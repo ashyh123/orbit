@@ -1128,6 +1128,8 @@ struct SkillCliArgs {
 enum SkillSub {
     /// Save a compiled local skill
     Save(SkillSaveCliArgs),
+    /// Initialize a zero-plaintext recipe from a starter template
+    Init(SkillInitCliArgs),
     /// List saved local skills
     List {
         #[arg(long = "json")]
@@ -1135,6 +1137,8 @@ enum SkillSub {
     },
     /// Run a saved local skill
     Run(SkillRunCliArgs),
+    /// Poll a saved local skill in a persistent QuickJS session and fire a webhook on change
+    Poll(SkillPollCliArgs),
     /// Remove a saved local skill
     Rm {
         name: String,
@@ -1158,6 +1162,25 @@ struct SkillSaveCliArgs {
     description: String,
     #[arg(long = "domains", value_delimiter = ',')]
     domains: Vec<String>,
+    #[arg(long, default_value = "general")]
+    kind: String,
+    #[arg(long = "json")]
+    json_out: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
+struct SkillInitCliArgs {
+    name: String,
+    #[arg(long)]
+    kind: String,
+    #[arg(long)]
+    domain: Option<String>,
+    #[arg(long)]
+    url: Option<String>,
+    #[arg(long)]
+    credential: Option<String>,
+    #[arg(long, default_value = "")]
+    description: String,
     #[arg(long = "json")]
     json_out: bool,
 }
@@ -1171,6 +1194,29 @@ struct SkillRunCliArgs {
     session: Option<String>,
     #[arg(long, default_value_t = DEFAULT_CLI_TIMEOUT_MS)]
     timeout_ms: u64,
+    #[arg(long = "json")]
+    json_out: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
+struct SkillPollCliArgs {
+    name: String,
+    #[arg(long, default_value_t = 30_000)]
+    interval_ms: u64,
+    #[arg(long)]
+    webhook: Option<String>,
+    #[arg(long = "webhook-header")]
+    webhook_headers: Vec<String>,
+    #[arg(long)]
+    webhook_secret: Option<String>,
+    #[arg(long)]
+    state_file: Option<std::path::PathBuf>,
+    #[arg(long)]
+    once: bool,
+    #[arg(long)]
+    emit_initial: bool,
+    #[arg(long, default_value = "{}")]
+    params: String,
     #[arg(long = "json")]
     json_out: bool,
 }
@@ -1225,8 +1271,10 @@ fn parse_skill_run_args(args: &[&str]) -> Result<Option<SkillRunArgs>, ExitCode>
 fn run_skill_cli(args: SkillCliArgs) -> ExitCode {
     match args.sub {
         Some(SkillSub::Save(opts)) => run_skill_save_cli(opts),
+        Some(SkillSub::Init(opts)) => run_skill_init_cli(opts),
         Some(SkillSub::List { json_out }) => run_skill_list_cli(json_out),
         Some(SkillSub::Run(opts)) => run_skill_run_cli(opts),
+        Some(SkillSub::Poll(opts)) => run_skill_poll_cli(opts),
         Some(SkillSub::Rm { name, json_out }) => run_skill_rm_cli(&name, json_out),
         None => {
             let md = skill::skill_markdown();
@@ -1267,17 +1315,62 @@ fn run_skill_save_cli(opts: SkillSaveCliArgs) -> ExitCode {
         .filter(|s| !s.is_empty())
         .collect();
 
-    match skills_store::save_skill(&opts.name, &source, &opts.description, &domains) {
+    let kind = match skills_store::SkillKind::parse(&opts.kind) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("sedna skill save: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match skills_store::save_skill_with_kind(&opts.name, &source, &opts.description, &domains, kind)
+    {
         Ok(entry) => {
             if opts.json_out {
                 print_json_pretty(&entry.to_json());
             } else {
-                println!("Saved skill '{}'", entry.name);
+                println!("Saved {} skill '{}'", entry.kind.as_str(), entry.name);
             }
             ExitCode::SUCCESS
         }
         Err(err) => {
             eprintln!("sedna skill save: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_skill_init_cli(opts: SkillInitCliArgs) -> ExitCode {
+    let kind = match skills_store::SkillKind::parse(&opts.kind) {
+        Ok(k) => k,
+        Err(err) => {
+            eprintln!("sedna skill init: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let code = skills_store::recipe_template(
+        kind,
+        opts.domain.as_deref(),
+        opts.url.as_deref(),
+        opts.credential.as_deref(),
+    );
+    let domains: Vec<String> = opts
+        .domain
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match skills_store::save_skill_with_kind(&opts.name, &code, &opts.description, &domains, kind) {
+        Ok(entry) => {
+            if opts.json_out {
+                print_json_pretty(&entry.to_json());
+            } else {
+                println!("Initialized {} skill '{}'", entry.kind.as_str(), entry.name);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("sedna skill init: {err}");
             ExitCode::FAILURE
         }
     }
@@ -1345,6 +1438,202 @@ fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
 #[cfg(not(feature = "script"))]
 fn run_skill_run_cli(_opts: SkillRunCliArgs) -> ExitCode {
     eprintln!("sedna skill run: script support is not enabled in this build");
+    ExitCode::FAILURE
+}
+
+fn canonical_result_hash(value: &Value) -> String {
+    let canonical = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+    let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn load_poll_state_hash(path: &std::path::Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Failed to read state file {}: {e}", path.display())),
+    }
+}
+
+fn save_poll_state_hash(path: &std::path::Path, hash: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create state file directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    std::fs::write(path, format!("{hash}\n"))
+        .map_err(|e| format!("Failed to write state file {}: {e}", path.display()))
+}
+
+fn evaluate_poll_change(
+    prior_hash: Option<&str>,
+    current_hash: &str,
+    is_first_tick: bool,
+    emit_initial: bool,
+) -> bool {
+    match prior_hash {
+        None => true,
+        Some(prev) => prev != current_hash || (is_first_tick && emit_initial),
+    }
+}
+
+#[cfg(feature = "script")]
+fn run_skill_poll_cli(opts: SkillPollCliArgs) -> ExitCode {
+    let params_json: Value = match serde_json::from_str(&opts.params) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("sedna skill poll: invalid --params JSON: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let headers = match parse_webhook_headers(&opts.webhook_headers) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("sedna skill poll: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(hook) = &opts.webhook {
+        if let Err(e) = webhook::validate_webhook_url(hook) {
+            eprintln!("sedna skill poll: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(err) = skills_store::load_skill(&opts.name) {
+        eprintln!("sedna skill poll: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut prior_hash = match opts.state_file.as_deref() {
+        Some(path) => match load_poll_state_hash(path) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("sedna skill poll: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let client = match connect_cli_client("sedna skill poll") {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("sedna skill poll: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sessions = SessionManager::new();
+    let session_name = Some(format!("skill-poll-{}", opts.name));
+    let code = format!(
+        "return await orbit.skill({}, {});",
+        serde_json::to_string(&opts.name).unwrap_or_default(),
+        serde_json::to_string(&params_json).unwrap_or_else(|_| "{}".to_string()),
+    );
+
+    let mut is_first_tick = true;
+    loop {
+        let req = ScriptRequest {
+            code: code.clone(),
+            session: session_name.clone(),
+            reset: false,
+            timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
+            cancel: None,
+        };
+        match sessions.run(client.clone(), req) {
+            Ok(out) => {
+                let current_hash = canonical_result_hash(&out.value);
+                let changed = evaluate_poll_change(
+                    prior_hash.as_deref(),
+                    &current_hash,
+                    is_first_tick,
+                    opts.emit_initial,
+                );
+                if changed {
+                    prior_hash = Some(current_hash.clone());
+                    if let Some(path) = opts.state_file.as_deref() {
+                        if let Err(e) = save_poll_state_hash(path, &current_hash) {
+                            eprintln!("sedna skill poll: {e}");
+                        }
+                    }
+                    let mut payload = json!({
+                        "changed": true,
+                        "skill": opts.name,
+                        "hash": current_hash,
+                        "result": out.value,
+                    });
+                    if let Some(hook) = &opts.webhook {
+                        match webhook::deliver_webhook(&webhook::WebhookRequest {
+                            url: hook.clone(),
+                            payload: payload.clone(),
+                            headers: headers.clone(),
+                            secret: opts.webhook_secret.clone(),
+                            timeout_ms: webhook::DEFAULT_TIMEOUT_MS,
+                            max_retries: webhook::DEFAULT_MAX_RETRIES,
+                        }) {
+                            Ok(receipt) => {
+                                payload["delivered"] =
+                                    serde_json::to_value(receipt).unwrap_or(Value::Null);
+                            }
+                            Err(e) => {
+                                eprintln!("sedna skill poll webhook error: {e}");
+                            }
+                        }
+                    }
+                    if opts.json_out {
+                        print_json_pretty(&payload);
+                    } else {
+                        let short = &current_hash[..12.min(current_hash.len())];
+                        println!("[{}] changed hash={short}", opts.name);
+                    }
+                } else {
+                    let payload = json!({
+                        "changed": false,
+                        "skill": opts.name,
+                        "hash": current_hash,
+                    });
+                    if opts.json_out {
+                        print_json_pretty(&payload);
+                    } else {
+                        let short = &current_hash[..12.min(current_hash.len())];
+                        println!("[{}] unchanged hash={short}", opts.name);
+                    }
+                }
+                if opts.once {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Err(e) => {
+                eprintln!("sedna skill poll: {e}");
+                if opts.once {
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        is_first_tick = false;
+        std::thread::sleep(Duration::from_millis(opts.interval_ms.max(250)));
+    }
+}
+
+#[cfg(not(feature = "script"))]
+fn run_skill_poll_cli(_opts: SkillPollCliArgs) -> ExitCode {
+    eprintln!("sedna skill poll: script support is not enabled in this build");
     ExitCode::FAILURE
 }
 
@@ -2732,5 +3021,141 @@ mod tests {
             }
             _ => panic!("expected Watch"),
         }
+
+        let save_kind = Cli::try_parse_from([
+            "sedna",
+            "skill",
+            "save",
+            "my-api",
+            "-e",
+            "return 1;",
+            "--kind",
+            "api",
+            "--json",
+        ])
+        .unwrap();
+        match save_kind.command {
+            Command::Skill(SkillCliArgs {
+                sub: Some(SkillSub::Save(a)),
+                ..
+            }) => {
+                assert_eq!(a.name, "my-api");
+                assert_eq!(a.kind, "api");
+                assert!(a.json_out);
+            }
+            _ => panic!("expected Skill Save"),
+        }
+
+        let init_cmd = Cli::try_parse_from([
+            "sedna",
+            "skill",
+            "init",
+            "gh-login",
+            "--kind",
+            "login",
+            "--domain",
+            "github.com",
+            "--url",
+            "https://github.com/login",
+            "--credential",
+            "cred_gh",
+            "--description",
+            "GitHub login",
+            "--json",
+        ])
+        .unwrap();
+        match init_cmd.command {
+            Command::Skill(SkillCliArgs {
+                sub: Some(SkillSub::Init(a)),
+                ..
+            }) => {
+                assert_eq!(a.name, "gh-login");
+                assert_eq!(a.kind, "login");
+                assert_eq!(a.domain.as_deref(), Some("github.com"));
+                assert_eq!(a.url.as_deref(), Some("https://github.com/login"));
+                assert_eq!(a.credential.as_deref(), Some("cred_gh"));
+                assert_eq!(a.description, "GitHub login");
+                assert!(a.json_out);
+            }
+            _ => panic!("expected Skill Init"),
+        }
+
+        let poll_cmd = Cli::try_parse_from([
+            "sedna",
+            "skill",
+            "poll",
+            "hn-poll",
+            "--interval-ms",
+            "1500",
+            "--webhook",
+            "https://hook.example/poll",
+            "--webhook-header",
+            "X-Test: 1",
+            "--webhook-secret",
+            "sec",
+            "--state-file",
+            "/tmp/hn.sha256",
+            "--once",
+            "--emit-initial",
+            "--params",
+            "{\"limit\":5}",
+            "--json",
+        ])
+        .unwrap();
+        match poll_cmd.command {
+            Command::Skill(SkillCliArgs {
+                sub: Some(SkillSub::Poll(a)),
+                ..
+            }) => {
+                assert_eq!(a.name, "hn-poll");
+                assert_eq!(a.interval_ms, 1500);
+                assert_eq!(a.webhook.as_deref(), Some("https://hook.example/poll"));
+                assert_eq!(a.webhook_headers, vec!["X-Test: 1"]);
+                assert_eq!(a.webhook_secret.as_deref(), Some("sec"));
+                assert_eq!(
+                    a.state_file.as_deref(),
+                    Some(std::path::Path::new("/tmp/hn.sha256"))
+                );
+                assert!(a.once);
+                assert!(a.emit_initial);
+                assert_eq!(a.params, "{\"limit\":5}");
+                assert!(a.json_out);
+            }
+            _ => panic!("expected Skill Poll"),
+        }
+    }
+
+    #[test]
+    fn skill_poll_state_hash_and_change_detection() {
+        let h1 = canonical_result_hash(&json!({ "a": 1, "b": "x" }));
+        let h2 = canonical_result_hash(&json!({ "a": 1, "b": "x" }));
+        let h3 = canonical_result_hash(&json!({ "a": 2, "b": "x" }));
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        // No prior state -> always changed.
+        assert!(evaluate_poll_change(None, &h1, true, false));
+        // Same hash, prior state exists, no emit_initial -> unchanged.
+        assert!(!evaluate_poll_change(Some(&h1), &h1, true, false));
+        // Same hash, prior state exists, emit_initial on first tick -> changed.
+        assert!(evaluate_poll_change(Some(&h1), &h1, true, true));
+        // Same hash, prior state exists, emit_initial on subsequent tick -> unchanged.
+        assert!(!evaluate_poll_change(Some(&h1), &h1, false, true));
+        // Different hash -> changed.
+        assert!(evaluate_poll_change(Some(&h1), &h3, false, false));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sedna-poll-state-test-{}.sha256",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(load_poll_state_hash(&tmp).unwrap(), None);
+        save_poll_state_hash(&tmp, &h1).unwrap();
+        assert_eq!(
+            load_poll_state_hash(&tmp).unwrap().as_deref(),
+            Some(h1.as_str())
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

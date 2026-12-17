@@ -87,9 +87,13 @@ Press <kbd>Esc</kbd> in an active agent Space to take over.
 - **Agents you can watch.** A ghost cursor and status bar show what the agent is
   doing. A floating PiP window follows background work. Every call lands in a
   `0600` JSONL audit log (`sedna audit`).
-- **Record once, replay for free.** `sedna record` turns a workflow you show it
-  once into a local QuickJS skill in `~/.sedna/skills/`. Replays take about 5 ms
-  and spend no LLM tokens.
+- **Record once, replay for free.** `sedna record` and lightweight local recipes
+  (`~/.sedna/skills/`, `sedna skill init`, `sedna skill save --kind <general|login|poll|api>`)
+  save parameterized QuickJS workflows with a zero-plaintext secret guard
+  (`check_no_plaintext_secrets`, using `p.auth.*` handles for logins). Replays
+  take about 5 ms, `sedna skill poll` checks for changes via SHA-256 diffing and
+  HMAC-SHA256 webhooks with zero LLM tokens, and <kbd>⌘L</kbd> surfaces them
+  via `skill` / `recipe` prefix discovery.
 - **Built for real websites.** Covers uploads, downloads, popups, OAuth,
   drag-and-drop, canvas, network mocking, HAR export, PDF export and raw CDP. It
   also exposes sites' own WebMCP (`navigator.modelContext`) tools, and Sedna
@@ -195,6 +199,10 @@ sedna tools                                # list the MCP tools
 sedna install-cli [--path <dest>] [--uninstall] [--json]
 sedna setup-mcp [--client <name>] [--slim | --micro | --full] [--dry-run] [--json]
 sedna skill [--json]                       # print the built-in SKILL.md
+sedna skill init <name> --kind <general|login|poll|api> [--domain <d>] [--url <u>] [--credential <id>] [--json]
+sedna skill save <name> [-e <code> | <file>] [--kind <general|login|poll|api>] [--domains <d1,d2>] [--json]
+sedna skill poll <name> [--interval-ms N] [--once] [--state-file <path>] [--webhook <url>] [--webhook-secret <s>] [--json]
+sedna skill <list | run <name> [--args <json>] | rm <name>> [--json]
 sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>]
 sedna record <name>                        # record a GUI workflow into a local skill
 sedna doctor [--json]                      # check CLI, sockets, sessions, MCP and installed guides

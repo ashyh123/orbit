@@ -2,7 +2,7 @@
 //!
 //! Each skill is stored as two `0600` files in a `0700` directory:
 //! - `<name>.js`: JavaScript body executed with `(params, orbit)`
-//! - `<name>.meta.json`: metadata (`description`, `domains`, `created_at`)
+//! - `<name>.meta.json`: metadata (`description`, `domains`, `created_at`, `kind`)
 
 use std::{
     fs,
@@ -16,6 +16,40 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Category of a saved local recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillKind {
+    #[default]
+    General,
+    Login,
+    Poll,
+    Api,
+}
+
+impl SkillKind {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "general" => Ok(Self::General),
+            "login" => Ok(Self::Login),
+            "poll" => Ok(Self::Poll),
+            "api" => Ok(Self::Api),
+            other => Err(format!(
+                "Invalid skill kind {other:?}: expected general, login, poll, or api"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Login => "login",
+            Self::Poll => "poll",
+            Self::Api => "api",
+        }
+    }
+}
+
 /// Metadata stored alongside `<name>.js` in `<name>.meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +57,8 @@ pub struct SkillMeta {
     pub description: String,
     pub domains: Vec<String>,
     pub created_at: u64,
+    #[serde(default)]
+    pub kind: SkillKind,
 }
 
 impl SkillMeta {
@@ -35,13 +71,15 @@ impl SkillMeta {
     }
 }
 
-/// Summary entry returned by [`list_skills`] and [`save_skill`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Summary entry returned by [`list_skills`], [`save_skill`], and [`save_skill_with_kind`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillEntry {
     pub name: String,
     pub description: String,
     pub domains: Vec<String>,
     pub created_at: u64,
+    #[serde(default)]
+    pub kind: SkillKind,
 }
 
 impl SkillEntry {
@@ -152,11 +190,285 @@ fn read_meta_or_default(meta_path: &Path) -> SkillMeta {
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
     {
         Some(v) => SkillMeta::from_json(&v),
-        None => SkillMeta {
-            description: String::new(),
-            domains: Vec::new(),
-            created_at: 0,
-        },
+        None => SkillMeta::default(),
+    }
+}
+
+fn secret_guard_err(reason: &str) -> String {
+    format!(
+        "Refusing to save skill containing {reason}. Use `p.auth.fill(id, \"password\" | \"totp\")` or `p.auth.login(id)` instead of hardcoding secrets."
+    )
+}
+
+fn extract_quoted_literal(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.first()?;
+    if !matches!(quote, b'"' | b'\'' | b'`') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            if quote == b'`' && out.contains("${") {
+                return None;
+            }
+            return Some((out, i + 1));
+        }
+        let ch = s[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn has_hardcoded_secret_assignment(code: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "totp_secret",
+        "totpsecret",
+        "client_secret",
+        "api_secret",
+        "secret_key",
+        "passphrase",
+        "password",
+        "passwd",
+    ];
+    let lower = code.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for key in KEYS {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let start = search_from + rel;
+            let end = start + key.len();
+            search_from = end;
+
+            if start > 0 && is_ident_char(bytes[start - 1]) {
+                continue;
+            }
+            if end < bytes.len() && is_ident_char(bytes[end]) {
+                continue;
+            }
+
+            let mut rest = code[end..].trim_start();
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                rest = after_colon.trim_start();
+            } else if let Some(after_eq) = rest.strip_prefix('=') {
+                if after_eq.starts_with('=') {
+                    continue;
+                }
+                rest = after_eq.trim_start();
+            } else {
+                continue;
+            }
+
+            if let Some((lit, _)) = extract_quoted_literal(rest) {
+                if lit.chars().count() >= 6 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_hardcoded_fill_secret(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = code[search_from..].find(".fill") {
+        let dot_pos = search_from + rel;
+        search_from = dot_pos + 5;
+
+        // Always allow `p.auth.fill(...)` / `page.auth.fill(...)`.
+        let before = code[..dot_pos].trim_end();
+        if before.ends_with(".auth") || before == "auth" {
+            continue;
+        }
+
+        let after_fill = code[dot_pos + 5..].trim_start();
+        let Some(after_paren) = after_fill.strip_prefix('(') else {
+            continue;
+        };
+        let arg1 = after_paren.trim_start();
+
+        let (field_hint, after_arg1) = if let Some((lit, consumed)) = extract_quoted_literal(arg1) {
+            (lit.to_ascii_lowercase(), &arg1[consumed..])
+        } else if let Some(rest) = arg1.strip_prefix('/') {
+            let mut end = None;
+            let mut escaped = false;
+            for (idx, ch) in rest.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == '/' {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            let Some(slash_idx) = end else {
+                continue;
+            };
+            let pat = rest[..slash_idx].to_ascii_lowercase();
+            let mut tail = &rest[slash_idx + 1..];
+            while tail
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            {
+                tail = &tail[1..];
+            }
+            (pat, tail)
+        } else {
+            continue;
+        };
+
+        if !(field_hint.contains("pass")
+            || field_hint.contains("secret")
+            || field_hint.contains("totp")
+            || field_hint.contains("otp")
+            || field_hint.contains("pin"))
+        {
+            continue;
+        }
+
+        let after_comma = after_arg1.trim_start();
+        let Some(arg2_raw) = after_comma.strip_prefix(',') else {
+            continue;
+        };
+        let arg2 = arg2_raw.trim_start();
+        if let Some((lit, _)) = extract_quoted_literal(arg2) {
+            if lit.chars().count() >= 6 {
+                return true;
+            }
+        }
+        let _ = bytes;
+    }
+    false
+}
+
+/// Rejects skill scripts that embed plaintext credentials, TOTP URIs, private keys, or API tokens.
+pub fn check_no_plaintext_secrets(code: &str) -> Result<(), String> {
+    let lower = code.to_ascii_lowercase();
+    if lower.contains("otpauth://totp/") || lower.contains("otpauth://hotp/") {
+        return Err(secret_guard_err("an otpauth:// URI"));
+    }
+
+    for (idx, _) in code.match_indices("-----BEGIN ") {
+        let header_line = code[idx..].lines().next().unwrap_or("");
+        if header_line.contains("PRIVATE KEY-----") {
+            return Err(secret_guard_err("a private key PEM block"));
+        }
+    }
+
+    for prefix in [
+        "sk-proj-",
+        "sk-ant-",
+        "sk-live-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+    ] {
+        if code.contains(prefix) {
+            return Err(secret_guard_err(&format!("a {prefix} token")));
+        }
+    }
+
+    for (idx, _) in code.match_indices("AKIA") {
+        let rest = &code.as_bytes()[idx + 4..];
+        if rest.len() >= 16
+            && rest[..16]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(secret_guard_err("an AWS access key"));
+        }
+    }
+
+    if has_hardcoded_secret_assignment(code) || has_hardcoded_fill_secret(code) {
+        return Err(secret_guard_err("a hardcoded password or secret literal"));
+    }
+
+    Ok(())
+}
+
+/// Generates a zero-plaintext starter recipe for the requested [`SkillKind`].
+pub fn recipe_template(
+    kind: SkillKind,
+    domain: Option<&str>,
+    url: Option<&str>,
+    credential_id: Option<&str>,
+) -> String {
+    let default_url = match (url, domain) {
+        (Some(u), _) if !u.trim().is_empty() => u.trim().to_string(),
+        (_, Some(d)) if !d.trim().is_empty() => format!("https://{}", d.trim()),
+        _ => "https://example.com".to_string(),
+    };
+    let url_json =
+        serde_json::to_string(&default_url).unwrap_or_else(|_| "\"https://example.com\"".into());
+    let cred_json = credential_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::to_string(s).ok())
+        .unwrap_or_else(|| "null".to_string());
+
+    match kind {
+        SkillKind::Login => format!(
+            "const targetUrl = params.url || {url_json};\n\
+const credId = params.credential_id || {cred_json};\n\
+const p = await orbit.open(targetUrl, {{ profile: params.profile }});\n\
+await p.waitForLoadState(\"domcontentloaded\").catch(() => {{}});\n\
+let auth = await p.authState();\n\
+if (!auth.authenticated && credId) {{\n\
+  await p.auth.login(credId);\n\
+  auth = await p.authState();\n\
+}}\n\
+return {{ ok: Boolean(auth.authenticated), url: p.url(), auth }};\n"
+        ),
+        SkillKind::Poll => format!(
+            "const targetUrl = params.url || {url_json};\n\
+const p = await orbit.open(targetUrl, {{ new_tab: true, profile: params.profile }});\n\
+try {{\n\
+  await p.waitForLoadState(\"domcontentloaded\").catch(() => {{}});\n\
+  const title = await p.title();\n\
+  const text = (await p.innerText(\"body\")) || \"\";\n\
+  return {{ url: p.url(), title, text: text.slice(0, 4000) }};\n\
+}} finally {{\n\
+  await p.close().catch(() => {{}});\n\
+}}\n"
+        ),
+        SkillKind::Api => format!(
+            "const targetUrl = params.url || {url_json};\n\
+const endpoint = params.endpoint || targetUrl;\n\
+const p = await orbit.open(targetUrl, {{ profile: params.profile }});\n\
+await p.waitForLoadState(\"domcontentloaded\").catch(() => {{}});\n\
+return await p.evaluate(async (ep) => {{\n\
+  const res = await fetch(ep, {{ credentials: \"include\" }});\n\
+  const text = await res.text();\n\
+  try {{ return {{ status: res.status, data: JSON.parse(text) }}; }} catch {{ return {{ status: res.status, text }}; }}\n\
+}}, endpoint);\n"
+        ),
+        SkillKind::General => format!(
+            "const targetUrl = params.url || {url_json};\n\
+const p = await orbit.open(targetUrl, {{ profile: params.profile }});\n\
+await p.waitForLoadState(\"domcontentloaded\").catch(() => {{}});\n\
+return {{ url: p.url(), title: await p.title() }};\n"
+        ),
     }
 }
 
@@ -167,10 +479,22 @@ pub fn save_skill(
     description: &str,
     domains: &[String],
 ) -> Result<SkillEntry, String> {
+    save_skill_with_kind(name, code, description, domains, SkillKind::General)
+}
+
+/// Saves or updates a compiled skill with an explicit [`SkillKind`].
+pub fn save_skill_with_kind(
+    name: &str,
+    code: &str,
+    description: &str,
+    domains: &[String],
+    kind: SkillKind,
+) -> Result<SkillEntry, String> {
     validate_skill_name(name)?;
     if code.trim().is_empty() {
         return Err("Skill code cannot be empty".to_string());
     }
+    check_no_plaintext_secrets(code)?;
     let dir = ensure_skills_dir()?;
     let (js_path, meta_path) = skill_paths(&dir, name);
 
@@ -182,6 +506,7 @@ pub fn save_skill(
             .filter(|d| !d.is_empty())
             .collect(),
         created_at: now_epoch_secs(),
+        kind,
     };
     let meta_json = serde_json::to_string_pretty(&meta.to_json())
         .map_err(|e| format!("Failed to serialize skill metadata: {e}"))?;
@@ -194,6 +519,7 @@ pub fn save_skill(
         description: meta.description,
         domains: meta.domains,
         created_at: meta.created_at,
+        kind: meta.kind,
     })
 }
 
@@ -251,6 +577,7 @@ pub fn list_skills() -> Result<Vec<SkillEntry>, String> {
             description: meta.description,
             domains: meta.domains,
             created_at: meta.created_at,
+            kind: meta.kind,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -398,5 +725,117 @@ mod tests {
             assert!(load_skill("../escape").is_err());
             assert!(remove_skill("../escape").is_err());
         });
+    }
+
+    #[test]
+    fn skill_kind_roundtrip_and_legacy_meta_compat() {
+        assert_eq!(SkillKind::parse("general").unwrap(), SkillKind::General);
+        assert_eq!(SkillKind::parse("LOGIN").unwrap(), SkillKind::Login);
+        assert_eq!(SkillKind::parse("poll").unwrap(), SkillKind::Poll);
+        assert_eq!(SkillKind::parse("api").unwrap(), SkillKind::Api);
+        assert!(SkillKind::parse("unknown").is_err());
+
+        with_temp_skills_dir("kinds", |dir| {
+            let saved = save_skill_with_kind(
+                "gh-login",
+                "return true;",
+                "GitHub login",
+                &["github.com".to_string()],
+                SkillKind::Login,
+            )
+            .unwrap();
+            assert_eq!(saved.kind, SkillKind::Login);
+
+            let loaded = load_skill("gh-login").unwrap();
+            assert_eq!(loaded.meta.kind, SkillKind::Login);
+
+            let listed = list_skills().unwrap();
+            assert_eq!(listed[0].kind, SkillKind::Login);
+
+            // Legacy `.meta.json` lacking `kind` defaults to `SkillKind::General`.
+            write_private_file(&dir.join("legacy.js"), b"return 1;").unwrap();
+            write_private_file(
+                &dir.join("legacy.meta.json"),
+                br#"{"description":"old","domains":[],"created_at":1}"#,
+            )
+            .unwrap();
+            let legacy = load_skill("legacy").unwrap();
+            assert_eq!(legacy.meta.kind, SkillKind::General);
+        });
+    }
+
+    #[test]
+    fn secret_guard_rejects_plaintext_and_allows_safe_auth() {
+        let bad_cases = [
+            "const uri = 'otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP';",
+            "const uri = 'otpauth://hotp/Example:bob?secret=ABC';",
+            "const key = `-----BEGIN RSA PRIVATE KEY-----\nMIIE...`;",
+            "const key = '-----BEGIN PRIVATE KEY-----\nMIIE...';",
+            "const tok = 'sk-proj-1234567890abcdef';",
+            "const tok = 'sk-ant-1234567890abcdef';",
+            "const tok = 'sk-live-1234567890abcdef';",
+            "const tok = 'ghp_1234567890abcdef';",
+            "const tok = 'gho_1234567890abcdef';",
+            "const tok = 'github_pat_1234567890abcdef';",
+            "const tok = 'xoxb-1234567890-abcdef';",
+            "const tok = 'xoxp-1234567890-abcdef';",
+            "const aws = 'AKIAIOSFODNN7EXAMPLE';",
+            "const cfg = { password: \"hunter22\" };",
+            "const password = 'mySecretPassword';",
+            "const passwd: \"abcdef\";",
+            "const totp_secret = \"JBSWY3DPEHPK3PXP\";",
+            "const totpSecret = \"JBSWY3DPEHPK3PXP\";",
+            "await p.fill(\"password\", \"supersecret\");",
+            "await p.fill(/pass/i, 'supersecret');",
+        ];
+        for bad in bad_cases {
+            let err = check_no_plaintext_secrets(bad).unwrap_err();
+            assert!(
+                err.contains("p.auth.fill") && err.contains("p.auth.login"),
+                "error should mention p.auth.fill/login for {bad}: {err}"
+            );
+        }
+
+        let safe_cases = [
+            "await p.auth.fill('cred_1', 'password');",
+            "await p.auth.fill('cred_1', 'totp');",
+            "await p.auth.login('cred_1');",
+            "await p.fill('password', params.password);",
+            "await p.fill('password', env('MY_PW'));",
+            "const cfg = { password: \"\" };",
+            "if (field === \"password\") { return true; }",
+        ];
+        for safe in safe_cases {
+            assert!(
+                check_no_plaintext_secrets(safe).is_ok(),
+                "should allow safe code: {safe}"
+            );
+        }
+
+        with_temp_skills_dir("secret-guard", |_dir| {
+            assert!(save_skill("bad", "const password = \"hunter22\";", "", &[]).is_err());
+        });
+    }
+
+    #[test]
+    fn recipe_templates_pass_secret_guard() {
+        for kind in [
+            SkillKind::General,
+            SkillKind::Login,
+            SkillKind::Poll,
+            SkillKind::Api,
+        ] {
+            let code = recipe_template(
+                kind,
+                Some("github.com"),
+                Some("https://github.com/login"),
+                Some("cred_gh"),
+            );
+            assert!(
+                check_no_plaintext_secrets(&code).is_ok(),
+                "template for {kind:?} failed secret guard"
+            );
+            assert!(!code.trim().is_empty());
+        }
     }
 }

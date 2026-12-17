@@ -3077,6 +3077,7 @@
           code: String(code),
           description: o.description ? String(o.description) : "",
           domains: Array.isArray(o.domains) ? o.domains.map(String) : [],
+          ...(o.kind ? { kind: String(o.kind) } : {}),
         });
       },
       remove(name) {
