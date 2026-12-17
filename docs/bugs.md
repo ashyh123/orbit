@@ -112,6 +112,8 @@
 | [BUG-102](#bug-102) | 已修复 | [P3] 侧栏筛选有文字时，语义按钮名为“关闭筛选”但点击只清空文字 | `app/src/browser/sidebar.rs` | 2026-12-17 |
 | [BUG-103](#bug-103) | 已修复 | [P1] Pilot 等待超时后错用迟到的回复，已执行的操作报失败，窗口列表返回快照 | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
 | [BUG-104](#bug-104) | 已修复 | [P2] Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
+| [BUG-105](#bug-105) | 已修复 | [P2] Pilot 把整数坐标与等值的小数坐标判为不同，窗口尺寸断言误报 | `crates/gpui-pilot/src/protocol.rs` | 2026-12-17 |
+| [BUG-106](#bug-106) | 待修复 | [P2] 首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs`、`app/src/browser/page_ui.rs` | 2026-12-17 |
 
 ---
 
@@ -1255,7 +1257,7 @@
 - **状态** `已修复` · P1 · 2026-12-17 · `crates/gpui-pilot/src/client.rs`
 - **根因** `SocketClient::call_with_timeout` 仅按行读取下一条响应，既未核对响应 `id`，也未在超时或残帧后作废连接；后续 `windows()` 或 `observe` 会误读前一次请求的迟到回复，且 `windows()` 未校验结果结构而透传快照字段。
 - **修复** 为 `SocketClient` 增加 `poisoned` 状态：在写失败、读超时、EOF、残帧、JSON 错或 `id` 不匹配时立即毒化连接并报 `disconnected`；`PilotSession` 置 `transport_failed`、作废旧 `frame`、跳过脏连接失败取证（保留 `trace`），并严格校验 `windows()` 与 `observe_until()` 返回结构。
-- **验证** `crates/gpui-pilot/src/client.rs` 新增 5 组 `UnixListener` mock 单测并通过 `cargo test -p gpui-pilot`（19 unit + 9 integration）；提交 `6e8bbf6`。
+- **验证** `crates/gpui-pilot/src/client.rs` 新增 5 组 `UnixListener` mock 单测并通过 `cargo test -p gpui-pilot`（19 unit + 9 integration）；提交 `6e8bbf6`。后续 `669e3e0` 将回归场景迁到 `client/wire.rs` 和 `tests/wire_faults.rs`，断开时直接丢弃连接。真实隔离实例 `20261217-144358-907051` 第 43–50 步三次强制超时后分别获取窗口列表，均无快照串入。
 
 ---
 
@@ -1266,3 +1268,26 @@
 - **根因** 上游 CEF 158（Chromium 8127）`CefBrowserHost::Find` 传给 `StartFinding` 的 `scroll_to_match` 为 `false`，且 `Webview::find` 总是传 `find_next=1`、`on_find_result` 忽略了 `selection_rect`，导致仅更新匹配数/序号而页面停在 `scrollY = 0`。
 - **修复** 在 `PageState` 追踪 `last_find_query` 与 `last_find_scrolled`，区分首次查找与步进；在 `on_find_result` 对有效屏外最终命中通过 `find_scroll_into_view_js`（按缩放换算视口 DIP 矩形，优先 `window.scrollBy` 并兼容 SPA 内部滚动容器）将命中项居中滚入视口并标记重绘。
 - **验证** `cargo test -p gpui-cef` 204 项单测通过（覆盖首次/步进、`should_scroll_find_match` 去重、视口内不滚动、屏外居中与缩放计算）；提交 `5b6e330`。
+- **实机复验** `20261217-144137-774873` 第 12–17 步，选中第 1 和第 3 处后截图确认高亮在视口内。首次输入尚无活动匹配的情况单独见 [BUG-106](#bug-106)。
+
+---
+
+<a id="bug-105"></a>
+## BUG-105　Pilot 把整数坐标与等值的小数坐标判为不同
+
+- **状态** `已修复` · P2 · 2026-12-17 · `crates/gpui-pilot/src/protocol.rs`
+- **根因** `8396e74:crates/gpui-pilot/src/protocol.rs:287` 按 JSON 存储类型比较几何值。窗口实际为 `[0.0,0.0,800.0,560.0]`，目标 `[0,0,800,560]` 在相同尺寸下仍超时。见 `20261217-143740-751292` 第 54–55 步和 `055.png`。
+- **修复** `equal_value` 只在整数可安全表示时跨数值类型比较，保留子像素差异和大整数标识的精度。提交 `669e3e0`。
+- **验证** `geometry_accepts_integral_coordinates_but_preserves_subpixels_and_large_ids`、三种布局与渲染配置的 `just ui-review --check`，以及 `20261217-144358-907051` 第 35–36 步真实分屏窗口。
+
+---
+
+<a id="bug-106"></a>
+## BUG-106　首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处
+
+- **状态** `待修复` · P2 · 2026-12-17 · macOS 开发包后台 OSR 和原生 CEF 均复现
+- **复现** 用 `just ui-review --live` 在 Wikivoyage 大阪页按 ⌘F，输入 `Kansai International Airport`，等待 `find_finished=true`。计数为 0/3，页面停在页首，按一次 Enter 才到 1/3 并显示首处活动高亮。换 `Osaka Castle` 是 0/9，在 MDN 的 `Promise.all()` 页查找 `iterable` 是 0/14。匹配数量会随网站变化。
+- **定位** `crates/gpui-cef/src/platform/cef/page.rs:237–248` 和 `mod.rs:1504–1505` 对新词以 `find_next=false` 发起查找。实测首轮完成有匹配但活动序号为零。`page.rs:1290–1297` 仅在活动序号为正时处理滚动。`app/src/browser/page_ui.rs:419–428,624–633` 直接渲染该序号。与 BUG-104 的区别是还没有活动项，后续步进已能滚动。原生 CEF 后台窗口也显示 0/3，截图只能确认查找栏，普通前台窗口尚未复核。
+- **建议与回归** 核对 CEF 首次选择行为，在查找结果到达时让第一项可见。覆盖首次输入、换词、零匹配、下一处和上一处，确认不跳过第一项。前后台各做对照，截图验证活动高亮。
+- **临时规避** 显示 0/N 时按一次 Enter。自动评审同时检查活动序号、查询完成和可见高亮。
+- **本地证据** `20261217-144137-774873` 第 9–12、19–23 步（`011.png`、`012.png`、`021.png`）、`20261217-144358-907051` 第 23–26 步（`025.png`）和原生 CEF `20261217-144934-749771` 第 6–10 步（`008.png`、`010.png`）。
