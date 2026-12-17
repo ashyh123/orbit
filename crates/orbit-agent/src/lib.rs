@@ -36,3 +36,5 @@ pub mod skill;
 pub mod skills_store;
 pub mod socket;
 pub mod tools;
+#[cfg(feature = "cli")]
+pub mod webhook;

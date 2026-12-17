@@ -1051,6 +1051,13 @@ pub(super) async fn hand_off(
     cx: &mut AsyncApp,
 ) -> Result<Value, Error> {
     let reason = parse_hand_off_reason(params)?;
+    let kind = params
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let tab = super::named_tab(params)?;
     let non_blocking = params
         .get("non_blocking")
         .and_then(Value::as_bool)
@@ -1060,6 +1067,11 @@ pub(super) async fn hand_off(
         .ok_or_else(no_window)?;
     window
         .update(cx, |this, win, cx| {
+            if let Some(tab_id) = tab {
+                if let Some(resolved) = this.agent_tab(space_id, Some(tab_id)) {
+                    let _ = this.agent_page(space_id, resolved, win, cx);
+                }
+            }
             this.agent_handoff(space_id, reason.clone(), win, cx);
             if let Some(sid) = space_id {
                 this.note_agent_step(sid, reason.clone(), None, None, cx);
@@ -1081,24 +1093,33 @@ pub(super) async fn hand_off(
             }
             tid
         });
-        if let Some(tid) = task_id {
-            return Ok(json!({
+        let mut out = if let Some(tid) = task_id {
+            json!({
                 "text": format!(
                     "Handed off task {tid} to the person (non-blocking). They can take over and \
                      you can later claim it again."
                 ),
                 "task_id": tid,
                 "state": TaskState::HandedOff.as_str(),
-            }));
+            })
+        } else {
+            json!({
+                "text": "Handed off to the person (non-blocking).",
+                "state": TaskState::HandedOff.as_str(),
+            })
+        };
+        if let Some(ref kind) = kind {
+            out["kind"] = Value::String(kind.clone());
         }
-        return Ok(json!({
-            "text": "Handed off to the person (non-blocking).",
-            "state": TaskState::HandedOff.as_str(),
-        }));
+        return Ok(out);
     }
-    Ok(json!({
+    let mut out = json!({
         "text": "Handed off. Ask the user to complete the step, click Resume Agent (交回 Agent) and reply. Take a fresh snapshot when control returns.",
-    }))
+    });
+    if let Some(ref kind) = kind {
+        out["kind"] = Value::String(kind.clone());
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

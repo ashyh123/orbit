@@ -180,9 +180,10 @@ pub(super) fn space(
             }
             let name = info["name"].as_str().unwrap_or("");
             let count = info["tab_count"].as_u64().unwrap_or(0);
+            let keep_warm = info["keep_warm"].as_bool().unwrap_or(false);
             Ok(json!({
                 "space": info,
-                "text": format!("Space {id} ({name}): {count} tab(s), adblock={adblock_enabled} (blocked {adblock_blocked_count})."),
+                "text": format!("Space {id} ({name}): {count} tab(s), warm={keep_warm}, adblock={adblock_enabled} (blocked {adblock_blocked_count})."),
             }))
         }),
 
@@ -305,6 +306,18 @@ pub(super) fn space(
                     "adblock_enabled": adblock_enabled,
                     "adblock_blocked_count": adblock_blocked_count,
                     "text": format!("Set adblock for space {id} to {adblock_enabled}."),
+                }))
+            })
+        }
+
+        "set_warm" => {
+            let enabled = req_bool(params, "enabled", "set_warm")?;
+            with_space(connection, space_arg, cx, |this, _, id, cx| {
+                let keep_warm = this.agent_space_set_warm(id, enabled, cx).map_err(failed)?;
+                Ok(json!({
+                    "space_id": id,
+                    "keep_warm": keep_warm,
+                    "text": format!("Set keep_warm for space {id} to {keep_warm}."),
                 }))
             })
         }

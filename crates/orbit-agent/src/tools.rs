@@ -397,6 +397,7 @@ define_tools! {
             "task_id": str_prop!("Optional persistent task id to attach to or resume."),
             "profile_mode": enum_prop!(["ephemeral", "persistent", "clone_space"], "Profile isolation mode for the space."),
             "source_space_id": str_prop!("Source space id to clone when `profile_mode` is \"clone_space\"."),
+            "vault": enum_prop!(["none", "read_only"], "Optional vault access mode for the opened space."),
             "allowed_domains": {
                 "type": "array",
                 "items": { "type": "string" },
@@ -898,6 +899,8 @@ define_tools! {
         input: || object(json!({
             "reason": str_prop!("Why the person should take over (for example login, 2FA, or CAPTCHA)."),
             "non_blocking": bool_prop!(false, "Also mark a linked task as handed off for later claim. Both modes return immediately."),
+            "kind": enum_prop!(["general", "auth", "passkey", "oauth", "mfa", "captcha"], "Category of human assistance needed."),
+            "tab": tab(),
         }), &["reason"]),
         read_only: false,
         effect: Effect::Manages,
@@ -948,13 +951,15 @@ define_tools! {
         title: "Manage cookies and storage state",
         description: "Gets, sets, deletes, or clears cookies, or exports/imports storage state for a tab.",
         input: || object(json!({
-            "action": enum_prop!(["get", "set", "delete", "clear", "export_state", "import_state"], "Cookie or storage state action to perform."),
+            "action": enum_prop!(["get", "set", "delete", "clear", "export_state", "import_state", "domains"], "Cookie or storage state action to perform."),
             "urls": { "type": "array", "items": { "type": "string" }, "description": "Optional URLs to filter cookies when action is \"get\"." },
             "cookies": { "type": "array", "items": { "type": "object" }, "description": "Cookies to set when action is \"set\"." },
             "name": str_prop!("Cookie name when action is \"delete\"."),
             "url": str_prop!("URL scope when action is \"delete\"."),
-            "domain": str_prop!("Domain scope when action is \"delete\"."),
+            "domain": str_prop!("Domain scope when action is \"delete\" or substring filter when action is \"domains\"."),
             "path": str_prop!("Path scope when action is \"delete\"."),
+            "profile": str_prop!("Optional profile name when action is \"domains\"."),
+            "limit": int_prop!(1, 1000, 200, "Maximum number of domains to return when action is \"domains\"."),
             "state": { "type": "object", "description": "Storage state object to restore when action is \"import_state\"." },
             "tab": tab(),
         }), &["action"]),
@@ -962,7 +967,7 @@ define_tools! {
         effect: Effect::ReadsWhen {
             param: "action",
             default: None,
-            reads: &["get", "export_state"],
+            reads: &["get", "export_state", "domains"],
         },
         asks_the_person: false,
     },
@@ -1025,14 +1030,14 @@ define_tools! {
     Tool {
         name: "space",
         title: "Manage spaces",
-        description: "Inspects or manages Sedna Spaces (info, list_tabs, create, rename, delete, set_theme, suspend, wake, set_adblock).",
+        description: "Inspects or manages Sedna Spaces (info, list_tabs, create, rename, delete, set_theme, suspend, wake, set_adblock, set_warm).",
         input: || object(json!({
-            "action": enum_prop!(["info", "list_tabs", "create", "rename", "delete", "set_theme", "suspend", "wake", "set_adblock"], default: "info"),
+            "action": enum_prop!(["info", "list_tabs", "create", "rename", "delete", "set_theme", "suspend", "wake", "set_adblock", "set_warm"], default: "info"),
             "space": str_prop!("Target space name or id (defaults to active space)."),
             "name": str_prop!("Space name for create or rename."),
             "profile": str_prop!("Optional profile name or mode for create."),
             "theme": str_prop!("Preset theme name or index (0-9) for set_theme."),
-            "enabled": bool_prop!(desc: "Enable or disable adblock for set_adblock."),
+            "enabled": bool_prop!(desc: "Enable or disable adblock (set_adblock) or warm mode (set_warm)."),
         }), &[]),
         read_only: false,
         effect: Effect::ReadsWhen {
@@ -1116,6 +1121,27 @@ define_tools! {
         },
         asks_the_person: false,
     },
+    Tool {
+        name: "auth",
+        title: "Manage vault authentication",
+        description: "Lists sanitized credential handles or fills/logs in via the profile-scoped vault without exposing plaintext secrets.",
+        input: || object(json!({
+            "action": enum_prop!(["list", "status", "login", "fill"], default: "list"),
+            "id": str_prop!("Credential handle id from `list`."),
+            "domain": str_prop!("Optional domain substring filter for `list`."),
+            "tab": tab(),
+            "field": enum_prop!(["username", "password", "totp"], "Field to fill when action is \"fill\"."),
+            "selector": str_prop!("Optional CSS selector override for `fill`."),
+            "timeout_ms": int_prop!(1000, 120000, 15000, "Timeout in milliseconds for vault/login operations."),
+        }), &[]),
+        read_only: false,
+        effect: Effect::ReadsWhen {
+            param: "action",
+            default: Some("list"),
+            reads: &["list", "status"],
+        },
+        asks_the_person: true,
+    },
 }
 
 #[cfg(test)]
@@ -1126,7 +1152,7 @@ mod meta_tests {
 
     #[test]
     fn tool_metas_are_unique_and_found() {
-        assert_eq!(TOOL_METAS.len(), 43);
+        assert_eq!(TOOL_METAS.len(), 44);
         let mut seen = HashSet::new();
         for meta in TOOL_METAS {
             assert!(seen.insert(meta.name), "{} twice", meta.name);
@@ -1173,7 +1199,7 @@ mod tests {
 
     #[test]
     fn every_tool_is_classified_for_read_only_workspaces() {
-        assert_eq!(TOOLS.len(), 43, "a tool was added or removed");
+        assert_eq!(TOOLS.len(), 44, "a tool was added or removed");
         let reads = |tool: &Tool| !tool.acts(&json!({}));
         let classified: Vec<(&str, Effect)> = TOOLS.iter().map(|t| (t.name, t.effect)).collect();
         for (name, effect) in &classified {
@@ -1542,8 +1568,8 @@ mod tests {
     }
 
     #[test]
-    fn tool_count_is_43() {
-        assert_eq!(TOOLS.len(), 43);
+    fn tool_count_is_44() {
+        assert_eq!(TOOLS.len(), 44);
     }
 
     #[test]
@@ -1743,7 +1769,8 @@ mod tests {
                 "delete",
                 "clear",
                 "export_state",
-                "import_state"
+                "import_state",
+                "domains"
             ])
         );
         for field in [
@@ -2021,6 +2048,63 @@ mod tests {
             "slim tools/list payload grew to {} bytes",
             payload.len()
         );
+    }
+
+    #[test]
+    fn pa_scaffolding_schemas_match_contract() {
+        assert_eq!(SLIM_TOOL_NAMES, &["script", "hand_off", "wait_for_control"]);
+
+        let auth = find("auth").expect("auth tool registered");
+        assert!(auth.asks_the_person);
+        assert!(!auth.acts(&json!({})));
+        assert!(!auth.acts(&json!({ "action": "list" })));
+        assert!(!auth.acts(&json!({ "action": "status" })));
+        assert!(auth.acts(&json!({ "action": "login", "id": "cred_1" })));
+        assert!(auth.acts(&json!({ "action": "fill", "id": "cred_1", "field": "password" })));
+        let auth_schema = (auth.input)();
+        assert_eq!(
+            auth_schema["properties"]["action"]["enum"],
+            json!(["list", "status", "login", "fill"])
+        );
+        assert_eq!(
+            auth_schema["properties"]["field"]["enum"],
+            json!(["username", "password", "totp"])
+        );
+        for prop in ["id", "domain", "tab", "field", "selector", "timeout_ms"] {
+            assert!(
+                auth_schema["properties"].get(prop).is_some(),
+                "auth missing {prop}"
+            );
+        }
+
+        let cookies = find("cookies").expect("cookies tool registered");
+        assert!(!cookies.acts(&json!({ "action": "domains" })));
+        let cookies_schema = (cookies.input)();
+        assert!(cookies_schema["properties"].get("profile").is_some());
+        assert!(cookies_schema["properties"].get("limit").is_some());
+
+        let space = find("space").expect("space tool registered");
+        assert!(space.acts(&json!({ "action": "set_warm", "enabled": true })));
+        let space_schema = (space.input)();
+        assert!(space_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("set_warm")));
+
+        let open = find("open").expect("open tool registered");
+        let open_schema = (open.input)();
+        assert_eq!(
+            open_schema["properties"]["vault"]["enum"],
+            json!(["none", "read_only"])
+        );
+
+        let hand_off = find("hand_off").expect("hand_off tool registered");
+        let ho_schema = (hand_off.input)();
+        assert_eq!(
+            ho_schema["properties"]["kind"]["enum"],
+            json!(["general", "auth", "passkey", "oauth", "mfa", "captcha"])
+        );
+        assert!(ho_schema["properties"].get("tab").is_some());
     }
 
     #[test]

@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::agent::Agents;
 
+mod auth;
 mod batch;
 mod common;
 mod eval;
@@ -31,6 +32,7 @@ mod tests;
 mod wait;
 mod workspace;
 
+pub(crate) use self::auth::is_tab_auth_sealed;
 #[allow(unused_imports)]
 pub(crate) use self::common::validate_write_path;
 pub use self::common::TabRefs;
@@ -45,6 +47,7 @@ pub(super) use self::network::run_network_list_or_body_blocking;
 pub(super) use self::snapshot::{run_read_blocking, run_snapshot_with_refs};
 pub(super) use self::wait::run_wait_blocking;
 
+use self::auth::auth_tool;
 use self::batch::batch;
 use self::common::{may_act, note_call, off_main, refuse_while_dialog_open, says, tell_woken};
 use self::eval::{cdp_tool, eval_js};
@@ -158,6 +161,7 @@ fn tool_label(method: &str) -> Option<&'static str> {
         "wait_for_control" => "Waiting for you",
         "cdp" => "Running CDP command",
         "cookies" => "Managing cookies",
+        "auth" => "Using credential vault",
         "pdf" => "Saving PDF",
         "set_audio_muted" => "Toggling tab audio",
         "task" => "Managing tasks",
@@ -192,8 +196,21 @@ fn hits_page_while_dialog_open(method: &str, params: &Value) -> bool {
             params.get("action").and_then(Value::as_str),
             Some("export_state" | "import_state")
         ),
+        "auth" => matches!(
+            params.get("action").and_then(Value::as_str),
+            Some("login" | "fill")
+        ),
         _ => false,
     }
+}
+
+fn target_tab_id_for_call(connection: u64, params: &Value, cx: &mut AsyncApp) -> Option<u64> {
+    let named = named_tab(params).ok()?;
+    let (window, space_id) = cx.update(|cx| workspace_of(connection, cx))?;
+    window
+        .update(cx, |this, _, _| this.agent_tab(space_id, named))
+        .ok()
+        .flatten()
 }
 
 /// Returns the DevTools target id of the tab `params` addresses if it already
@@ -296,6 +313,16 @@ pub(super) async fn run(
             }
         }
     }
+    if method != "auth" {
+        if let Some(tab_id) = target_tab_id_for_call(connection, params, cx) {
+            if is_tab_auth_sealed(tab_id) {
+                return Err(Error::new(
+                    code::REFUSED,
+                    "Tab is temporarily sealed during a credential fill transaction.",
+                ));
+            }
+        }
+    }
     if hits_page_while_dialog_open(method, params) {
         if let Some(target) = live_target_for_call(connection, params, cx) {
             refuse_while_dialog_open(&target)?;
@@ -334,6 +361,7 @@ pub(super) async fn run(
         "wait_for_control" => wait_for_control(connection, params, cancel, cx).await,
         "cdp" => cdp_tool(connection, params, cancel, cx).await,
         "cookies" => cookies_tool(connection, params, cancel, cx).await,
+        "auth" => auth_tool(connection, params, cancel, cx).await,
         "pdf" => pdf_tool(connection, params, cancel, cx).await,
         "set_audio_muted" => set_audio_muted_tool(connection, params, cancel, cx).await,
         "task" => task_tool(connection, params, cx).await,

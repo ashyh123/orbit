@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A native macOS browser your AI agents can drive, with no AI inside.</b><br>
-  A Rust + GPUI shell over Chromium. A 43-tool MCP server. Page snapshots in a fraction of a millisecond.
+  A Rust + GPUI shell over Chromium. A 44-tool MCP server. Page snapshots in a fraction of a millisecond.
 </p>
 
 <p align="center">
@@ -74,7 +74,7 @@ Press <kbd>Esc</kbd> in an active agent Space to take over.
 
 ### A browser for your agents
 
-- **MCP in three sizes.** The full set of 43 tools, a 3-tool script-first set
+- **MCP in three sizes.** The full set of 44 tools, a 3-tool script-first set
   (`--slim`, the default), or a 1-tool code mode (`--micro`) that shrinks the
   tool schemas the agent must read by more than 100×.
 - **Scripts instead of round trips.** An embedded QuickJS-NG runtime runs a
@@ -83,8 +83,7 @@ Press <kbd>Esc</kbd> in an active agent Space to take over.
 - **Very fast page reads.** The renderer process writes accessibility snapshots
   straight to shared memory (p50 about 0.13 ms), caches them, and can return
   only what changed since the last snapshot.
-- **Real sessions.** Agents use your Main profile and its sign-ins by default.
-  They can also ask for a fresh `ephemeral` or `isolated` profile.
+- **Real sessions & zero-plaintext auth.** Agents use your Main profile and its sign-ins by default (with Warm PA Spaces via `space` `set_warm` and cookie domain discovery via `sedna context`). A profile-scoped Vault Broker (`auth` tool / `sedna auth`) lets agents list sanitized credential handles and blind-fill logins without exposing passwords or TOTP secrets. Agents can also ask for a fresh `ephemeral` or `isolated` profile (with vault access disabled).
 - **Agents you can watch.** A ghost cursor and status bar show what the agent is
   doing. A floating PiP window follows background work. Every call lands in a
   `0600` JSONL audit log (`sedna audit`).
@@ -188,7 +187,7 @@ session can deliver the page with
 <summary><b>Command reference</b></summary>
 
 ```sh
-sedna mcp [--full | --micro]               # MCP server on stdio (Slim, 3-tool; --full: all 43 tools; --micro: 1-tool code mode)
+sedna mcp [--full | --micro]               # MCP server on stdio (Slim, 3-tool; --full: all 44 tools; --micro: 1-tool code mode)
 sedna run [-e <code> | <file>] [options]   # run a JavaScript workflow (--session, --reset, --timeout-ms, --json)
 sedna session <list | close <id>>          # manage persistent script sessions
 sedna call <tool> [json]                   # single tool call
@@ -200,6 +199,10 @@ sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigra
 sedna record <name>                        # record a GUI workflow into a local skill
 sedna doctor [--json]                      # check CLI, sockets, sessions, MCP and installed guides
 sedna status [--json]                      # live Sedna and agent status
+sedna context [--profile <p>] [--domain <d>] [--json]  # active spaces, profiles, and cookie domains
+sedna collect <url...> [--mode <m>] [--webhook <url>] [--webhook-secret <s>] [--json]  # collect page/API data + optional HMAC-SHA256 webhook
+sedna auth <list|status|login|fill> [...]  # profile-scoped vault broker (zero-plaintext blind fill)
+sedna watch <url> [--selector|--text|--network] [--webhook <url>] [--json]  # poll condition and optionally emit webhook
 sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--json]
 sedna import list [--data-path <dir>]      # detected browsers and profiles
 sedna import --browser <name> [...]        # import cookies, bookmarks, history, extensions

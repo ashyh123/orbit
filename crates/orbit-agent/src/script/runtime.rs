@@ -1259,6 +1259,14 @@ fn register_host_bindings(ctx: &Context, state: &Arc<Mutex<RunState>>) -> Result
             globals.set("__orbit_skill", func)?;
         }
 
+        // __orbit_deliver(args_json: String) -> String
+        {
+            let func = Function::new(ctx.clone(), |args_json: String| -> String {
+                host::handle_deliver(&args_json)
+            })?;
+            globals.set("__orbit_deliver", func)?;
+        }
+
         // __orbit_help(topic: String) -> String
         {
             let func = Function::new(ctx.clone(), |topic: String| -> String {
@@ -3891,6 +3899,172 @@ mod tests {
         assert_eq!(out.value["showing"], json!(true));
         assert_eq!(out.value["watchParams"]["timeout_ms"], json!(3210));
         assert!(out.value["watchParams"].get("timeoutMs").is_none());
+
+        mgr.close_all();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pa_sdk_context_auth_collect_and_deliver() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hook_url = format!("http://{addr}/pa-hook");
+        let hook_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        for line in String::from_utf8_lossy(&raw[..end]).lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let reply =
+                "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            String::from_utf8_lossy(&raw).to_string()
+        });
+
+        let (_folder, client, server) = connect_mock("pa-sdk");
+        let mgr = SessionManager::new();
+
+        let code = format!(
+            r#"
+            const calls = [];
+            const origStart = globalThis.__orbit_start;
+            let authCheckCount = 0;
+            globalThis.__orbit_start = (id, method, paramsJson) => {{
+                const params = JSON.parse(paramsJson || "{{}}");
+                calls.push({{ method, params }});
+                const reply = (v) => Promise.resolve().then(() => __orbit_resolve(id, JSON.stringify(v)));
+                if (method === "spaces") return reply({{ spaces: [{{ id: 1, name: "Work", profile: "Work" }}] }});
+                if (method === "cookies" && params.action === "domains") return reply({{ domains: [{{ domain: "example.com", has_session_hint: true }}] }});
+                if (method === "auth" && params.action === "list") return reply({{ vault_available: true, credentials: [{{ id: "cred_1", domain: "example.com" }}] }});
+                if (method === "auth" && params.action === "login") return reply({{ ok: true }});
+                if (method === "open") return reply({{ tab: "t99", url: params.url, title: "Example" }});
+                if (method === "eval") {{
+                    authCheckCount += 1;
+                    if (authCheckCount === 1) {{
+                        return reply({{ value: {{ authenticated: false, state: "login_required", reason: "Password", url: "https://example.com/login", title: "Sign in" }} }});
+                    }}
+                    return reply({{ value: {{ authenticated: true, state: "authenticated", reason: "ok", url: "https://example.com/app", title: "App" }} }});
+                }}
+                if (method === "read") return reply({{ text: "hello world" }});
+                if (method === "describe") return reply({{ forms: [] }});
+                if (method === "collections") return reply({{ tables: [] }});
+                if (method === "close_tab") return reply({{ ok: true }});
+                return origStart(id, method, paramsJson, "");
+            }};
+
+            const ctx = await orbit.context();
+            const collected = await orbit.collect("https://example.com/app", {{
+                mode: "page",
+                auth: "handoff",
+                autoLogin: true,
+                deliver: {{ url: {hook_url:?}, secret: "sec123" }},
+            }});
+            const helpAuth = orbit.help("auth");
+            const helpCollect = orbit.help("collect");
+            const helpDeliver = orbit.help("deliver");
+            return {{
+                ctx,
+                collected,
+                helpAuth,
+                helpCollect,
+                helpDeliver,
+                closedTab: calls.some((c) => c.method === "close_tab" && c.params.tab === "t99"),
+                autoLoggedIn: calls.some((c) => c.method === "auth" && c.params.action === "login" && c.params.id === "cred_1"),
+            }};
+            "#
+        );
+
+        let out = mgr
+            .run(
+                client.clone(),
+                ScriptRequest {
+                    code,
+                    session: None,
+                    reset: false,
+                    timeout_ms: 5_000,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+
+        let captured_req = hook_thread.join().unwrap();
+        assert!(captured_req
+            .to_ascii_lowercase()
+            .contains("x-sedna-signature-256: sha256="));
+
+        assert_eq!(
+            out.value["ctx"]["domains"][0]["domain"],
+            json!("example.com")
+        );
+        assert_eq!(
+            out.value["ctx"]["vault"]["credentials"][0]["id"],
+            json!("cred_1")
+        );
+        assert_eq!(out.value["collected"]["ok"], json!(true));
+        assert_eq!(out.value["collected"]["count"], json!(1));
+        assert_eq!(
+            out.value["collected"]["items"][0]["text"],
+            json!("hello world")
+        );
+        assert_eq!(out.value["collected"]["delivery"]["ok"], json!(true));
+        assert_eq!(out.value["collected"]["delivery"]["status"], json!(200));
+        assert!(
+            out.value["helpAuth"]
+                .as_str()
+                .unwrap()
+                .contains("authState"),
+            "helpAuth={:?}",
+            out.value["helpAuth"]
+        );
+        assert!(
+            out.value["helpCollect"]
+                .as_str()
+                .unwrap()
+                .contains("collect("),
+            "helpCollect={:?}",
+            out.value["helpCollect"]
+        );
+        assert!(
+            out.value["helpDeliver"]
+                .as_str()
+                .unwrap()
+                .contains("deliver("),
+            "helpDeliver={:?}",
+            out.value["helpDeliver"]
+        );
+        assert_eq!(out.value["closedTab"], json!(true));
+        assert_eq!(out.value["autoLoggedIn"], json!(true));
 
         mgr.close_all();
         drop(client);

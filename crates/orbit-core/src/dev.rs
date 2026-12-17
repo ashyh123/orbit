@@ -55,6 +55,23 @@ fn gated<T>(allowed: bool, read: impl FnOnce() -> T) -> Option<T> {
     allowed.then(read)
 }
 
+/// Dev-only credential vault fixture file (`ORBIT_DEV_VAULT_FILE`), disabled in
+/// signed releases.
+pub fn vault_file() -> Option<std::path::PathBuf> {
+    let raw = var_os("ORBIT_DEV_VAULT_FILE")?;
+    if raw.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(raw))
+    }
+}
+
+/// Dev-only flag to disable credential vault access (`ORBIT_DEV_DISABLE_VAULT=1`),
+/// disabled in signed releases.
+pub fn disable_vault() -> bool {
+    var("ORBIT_DEV_DISABLE_VAULT").as_deref() == Ok("1")
+}
+
 /// Says in the log that a signed release ignored hooks someone set, so a
 /// developer running one is not left wondering.
 pub fn warn_if_ignored() {

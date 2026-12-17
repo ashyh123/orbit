@@ -12,3 +12,4 @@ pub mod policy;
 pub mod sanitizer;
 pub mod server;
 pub mod snapshot;
+pub mod vault;

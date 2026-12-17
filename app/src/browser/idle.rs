@@ -127,7 +127,7 @@ impl BrowserWindow {
         self.spaces
             .iter()
             .enumerate()
-            .filter(|(_, space)| !space.is_task_space())
+            .filter(|(_, space)| !space.is_task_space() && !space.keep_warm)
             .flat_map(|(index, space)| {
                 let in_active_space = index == self.current;
                 space
@@ -229,7 +229,7 @@ impl BrowserWindow {
     fn cold_space_tabs(&self, limit: Option<Duration>, now: u64, cx: &Context<Self>) -> Vec<u64> {
         let window_id = self.browser_window_id(cx);
         (0..self.spaces.len())
-            .filter(|&index| self.spaces[index].is_task_space())
+            .filter(|&index| self.spaces[index].is_task_space() && !self.spaces[index].keep_warm)
             .filter(|&index| is_cold(&self.space_use(index, cx), limit, now))
             .flat_map(|index| {
                 let space = &self.spaces[index];
@@ -252,7 +252,9 @@ impl BrowserWindow {
         let window_id = self.browser_window_id(cx);
         (0..self.spaces.len())
             .filter(|&index| {
-                self.spaces[index].is_task_space() && agent_lets_go(self.space_use(index, cx).agent)
+                self.spaces[index].is_task_space()
+                    && !self.spaces[index].keep_warm
+                    && agent_lets_go(self.space_use(index, cx).agent)
             })
             .flat_map(|index| {
                 let space = &self.spaces[index];
@@ -481,6 +483,14 @@ impl BrowserWindow {
         {
             return;
         }
+        if !force_critical
+            && self
+                .find_tab(id)
+                .or_else(|| self.find_favorite(id))
+                .is_some_and(|(space_idx, _)| self.spaces[space_idx].keep_warm)
+        {
+            return;
+        }
         let window_id = self.browser_window_id(cx);
         let app: &App = cx;
         let guarded = self.all_tabs().find(|tab| tab.id == id).is_some_and(|tab| {
@@ -529,7 +539,13 @@ impl BrowserWindow {
     /// Freezes a background tab via `Page.setWebLifecycleState("frozen")`,
     /// keeping its JS execution context and scroll/DOM state intact.
     fn freeze_tab(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.shows_tab(id) || self.agent_needs(id, cx) {
+        if self.shows_tab(id)
+            || self.agent_needs(id, cx)
+            || self
+                .find_tab(id)
+                .or_else(|| self.find_favorite(id))
+                .is_some_and(|(space_idx, _)| self.spaces[space_idx].keep_warm)
+        {
             return;
         }
         let Some(webview) = self

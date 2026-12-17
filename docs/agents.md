@@ -1,7 +1,7 @@
 # Agents: Sedna as an MCP server
 
 [Documentation index](README.md) · [CLI setup](../README.md#for-agents) ·
-[MCP tools](#the-43-mcp-tools) · [Verification](development.md#testing-and-typechecking)
+[MCP tools](#the-44-mcp-tools) · [Verification](development.md#testing-and-typechecking)
 
 External agents such as Claude Code, Codex and Cursor can drive Sedna over
 MCP or the `sedna` CLI.
@@ -20,11 +20,11 @@ and can be toggled off in Settings).
     cancellation propagation into `agent.sock` and QuickJS-NG scripts). By
     default it lists the 3-tool Script-First surface (Slim: `script`, `hand_off`,
     `wait_for_control`; `--slim` is still
-    accepted) with server instructions; `--full` lists all 43 tools, and
+    accepted) with server instructions; `--full` lists all 44 tools, and
     `--micro` lists only `script`. In all modes, `return orbit.help("guide")`
     in a script gives the connected build's workflow and examples.
     `return orbit.help("topics")` lists the SDK reference topics. Every
-    mode accepts all 43 tools in `tools/call` and `script`. On the agent-task
+    mode accepts all 44 tools in `tools/call` and `script`. On the agent-task
     benchmark the full list cost about 12k tokens a turn against 3.5k for Slim;
   - `sedna run [-e <code> | <file>] [--session <id>] [--reset] [--timeout-ms <ms>] [--json]`:
     runs programmable JavaScript workflows in the embedded QuickJS-NG
@@ -44,7 +44,7 @@ and can be toggled off in Settings).
   - `sedna setup-mcp [--client <name>] [--command <path>] [--slim | --micro | --full] [--dry-run] [--uninstall] [--json]`:
     auto-detects and configures Claude Code, Cursor, Antigravity, Codex, Gemini
     CLI, and Windsurf with `.bak` backups (defaults to `["mcp", "--slim"]`; pass
-    `--micro` for 1-tool Code Mode or `--full` for all 43 tools);
+    `--micro` for 1-tool Code Mode or `--full` for all 44 tools);
   - `sedna audit [--tail N] [--since <dur|iso|ms>] [--tool <name>] [--path <file>] [--json]`:
     inspects `<profile>/agent-audit.jsonl` (`0600`, size-rotated, redacted);
   - `sedna skill [--json]` and `sedna install-skill [--dir <path>] [--client <claude|agents|codex|gemini|antigravity|all>] [--uninstall] [--json]`:
@@ -60,6 +60,17 @@ and can be toggled off in Settings).
     `agent.sock` is unreachable, `sedna` silently launches `Sedna.app`
     in the background (`/usr/bin/open -g -j -a <app> --args --background`,
     opt-out via `SEDNA_NO_AUTO_LAUNCH=1`) and waits up to 10s for readiness;
+  - `sedna context [--profile <p>] [--domain <d>] [--limit N] [--json]`:
+    discovers active Spaces, profiles, and logged-in cookie domains without
+    exposing cookie values;
+  - `sedna collect <url...> [--mode auto|page|apis|fetch] [--profile <p>] [--auth detect|handoff] [--webhook <url>] [--webhook-header K:V] [--webhook-secret <s>] [--json]`:
+    collects authenticated page/API data and optionally delivers an
+    HMAC-SHA256-signed JSON webhook (`X-Sedna-Signature-256: sha256=<hex>`)
+    with bounded retries on 5xx/transport errors;
+  - `sedna auth <list | status | login | fill>`: profile-scoped Vault Broker
+    CLI for zero-plaintext credential handle listing and atomic CDP blind-fill;
+  - `sedna watch <url> [--selector <css> | --text <t> | --network <pat>] [--interval-ms N] [--once] [--webhook <url>] [--webhook-secret <s>] [--json]`:
+    polls a URL for a matching condition and optionally emits a signed webhook;
   - `sedna doctor [--json]` and `sedna status [--json]`: checks CLI/PATH,
     `cli.sock` `status` RPC, `agent.sock` `0600` permissions, active script
     sessions, and MCP client configs;
@@ -172,7 +183,7 @@ for isolated tests, selectors and optional leak and sleep checks.
   is on, which it is by default) provides:
   - the MCP setup snippet (e.g.
     `claude mcp add sedna -- "/Applications/Sedna.app/Contents/MacOS/sedna" mcp --slim`,
-    or `--full` for all 43 tools) with a copy button;
+    or `--full` for all 44 tools) with a copy button;
   - **Run agents silently in the background** (`agents_quiet`, on by default):
     never switches your active Space or tab, raises windows, or steals focus
     while an agent works; instead, Sedna highlights the amber toolbar indicator
@@ -424,7 +435,7 @@ configures it) can scope itself by passing either option to `open`:
   - Guardrails are voluntary: an agent that never declares them is
     unrestricted, and a new connection starts unrestricted.
 
-## The 43 MCP tools
+## The 44 MCP tools
 
 MCP clients expose these as `mcp__sedna__<name>`. `tab` is optional on most
 tools and defaults to the active tab in the agent's Space (tab ids look like
@@ -438,7 +449,7 @@ default; pass `strict: false` to act on the first match).
 
 | Tool | Arguments & Defaults | Behavior |
 |---|---|---|
-| `open` | `url` (required), `new_tab` (default `true`), `then_snapshot` / `then_read` (default `false`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `space`, `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Sedna window on first call, attaching directly to an existing user Space via `space` without creating a duplicate domain-named space, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). `sedna call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit. Returns the tab id, plus the page's snapshot or text when `then_snapshot` / `then_read` is set (saving a separate call). When `new_tab` is not given (and neither are `space`, `profile`, `profile_mode` or `task_id`), an address one of the agent's tabs already shows answers with that tab (`reused: true`) instead of opening a duplicate. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
+| `open` | `url` (required), `new_tab` (default `true`), `then_snapshot` / `then_read` (default `false`), `name`, `profile` (`"ephemeral"` / `"isolated"` or omit for Main), `space`, `task_id`, `profile_mode` (`ephemeral` \| `persistent` \| `clone_space`), `source_space_id`, `vault` (`none` \| `read_only`), `allowed_domains` (opt-in host allowlist), `read_only` (opt-in, default `false`) | Opens a URL (any scheme) in the agent's Space (creating a unified Space in the existing Sedna window on first call, attaching directly to an existing user Space via `space` without creating a duplicate domain-named space, or attaching to a persistent `task_id`, using the user's Main profile by default or isolated/cloned profile modes). `vault: "read_only"` enables read-only credential access on a `clone_space` without write-back. `sedna call open '{"url":"...","space":"..."}'` preserves the tab in that Space on exit. Returns the tab id, plus the page's snapshot or text when `then_snapshot` / `then_read` is set (saving a separate call). When `new_tab` is not given (and neither are `space`, `profile`, `profile_mode` or `task_id`), an address one of the agent's tabs already shows answers with that tab (`reused: true`) instead of opening a duplicate. `allowed_domains` / `read_only` declare [opt-in guardrails](#opt-in-guardrails-allowed_domains-and-read_only). |
 | `tabs` | *(none)* | Lists the agent window's tabs: id, title, URL, loading state, and active flag. |
 | `navigate` | `tab`, `url` or `action` (`back` \| `forward` \| `reload`) | Navigates a tab (any URL scheme) or runs history/reload navigation. Returns the final URL. |
 | `close_tab` | `tab` (required) | Closes any tab in the active Space and evicts its page state. |
@@ -467,20 +478,21 @@ default; pass `strict: false` to act on the first match).
 | `spaces` | *(none)* | Lists all of the user's spaces (including private windows), all open to agents by default, and which space the agent window is currently in. |
 | `switch_space` | `space` (required), `reason` (required) | Attaches directly to an existing user Space (including private windows) without creating a duplicate temporary space, or switches to the isolated `"Agents"` space, auto-detaching any prior workspace without closing user tabs. |
 | `take_over` | `reason` (required), `space` | Claims any existing user Space (including private windows, native `NSView`) so the agent can inspect and act on its open tabs, auto-detaching any prior workspace without closing user tabs. |
-| `hand_off` | `reason` (required), `non_blocking` (default `false`) | Pauses the agent and returns immediately. With `non_blocking: true`, also marks a linked task as handed off for later claim. |
+| `hand_off` | `reason` (required), `non_blocking` (default `false`), `kind` (`general` \| `auth` \| `passkey` \| `oauth` \| `mfa` \| `captcha`), `tab` | Pauses the agent and returns immediately, optionally tagging the assistance category (`kind`) and target `tab`. With `non_blocking: true`, also marks a linked task as handed off for later claim. |
 | `wait_for_control` | `max_checks` (`1`–`300`, default `20`), `poll_interval_ms` (`100`–`10000`, default `1000`), `timeout_ms` (`1000`–`600000`, default `300000`) | Polls until the user clicks Resume Agent or `max_checks` checks complete (`resumed: false`). Passing `timeout_ms` overrides the check limit with a wall-clock timeout; either leaves the user in control. In scripts, check `(await orbit.waitForControl({ max_checks: 20, poll_interval_ms: 1000 })).resumed` and take a fresh snapshot when true. |
 | `script` | `code` (required), `session`, `reset` (default `false`), `timeout_ms` (`100`–`600000`, default `60000`) | Runs async JavaScript in QuickJS-NG. Page handles and top-level variables persist on the same MCP connection by default. Slim and Full include the core SDK declarations. Run `return orbit.help("more")` for additional methods. Errors identify the failing line and completed calls. Filter or aggregate large results in the script because returned JSON is truncated at 32 KB. |
 | `cdp` | `tab`, `method` (required), `params` | Raw Chrome DevTools Protocol escape hatch; accepts any well-formed `Domain.method` command. |
-| `cookies` | `tab`, `action` (`get` \| `set` \| `delete` \| `clear` \| `export_state` \| `import_state`, required), `urls`, `cookies`, `name`, `url`, `domain`, `path`, `state` | Reads/writes/deletes/clears cookies (including `HttpOnly`) and exports/imports `storageState` (`cookies` + origin `localStorage`). |
+| `cookies` | `tab`, `action` (`get` \| `set` \| `delete` \| `clear` \| `export_state` \| `import_state` \| `domains`, required), `urls`, `cookies`, `name`, `url`, `domain`, `path`, `profile`, `limit` (`1`–`1000`, default `200`), `state` | Reads/writes/deletes/clears cookies (including `HttpOnly`), exports/imports `storageState` (`cookies` + origin `localStorage`), or lists logged-in cookie `domains` (with optional `domain` substring filter, `profile`, and `limit`) without returning cookie values. |
 | `pdf` | `tab`, `path` (required), `landscape` (default `false`), `print_background` (default `false`), `scale` (`0.1`–`2.0`, default `1.0`) | Renders the tab to a PDF file at `path`. |
 | `set_audio_muted` | `tab`, `muted` (required boolean) | Mutes or unmutes audio playback for a tab. |
 | `task` | `action` (`list` \| `create` \| `claim` \| `detach` \| `close`, required), `task_id`, `label`, `keep` (`"all"` or array of tab ids) | Manages persistent cross-turn `TaskSpace` lifecycles across stateless or reconnecting agent sessions. |
 | `release` | `summary`, `keep` (`"all"` or array of tab ids, default `[]`), `name`, `present` (`"notify"` \| `"switch"` \| `"silent"`, default `"notify"`), `close` (legacy) | Marks the agent's task finished with an optional user-facing summary. Default (`keep` omitted or `[]`) closes agent-opened tabs and auto-destroys the temporary Space with zero residue; `keep: ["t4"]` or `keep: "all"` retains those tabs and delivers a persistent user Space (optionally renamed via `name`, presented via `present: "notify"` unread badge, `"switch"`, or `"silent"`; delivered Spaces sleep when idle and never auto-destroy). On a taken-over Space, always detaches without closing user tabs. |
-| `space` | `action` (`info` \| `list_tabs` \| `create` \| `rename` \| `delete` \| `set_theme` \| `suspend` \| `wake` \| `set_adblock`, default `"info"`), `space`, `name`, `profile`, `theme`, `enabled` | Inspects or manages Sedna Spaces (metadata, tab listing, creation, renaming, deletion, theme presets, sleeping/waking tabs, per-space adblock). |
+| `space` | `action` (`info` \| `list_tabs` \| `create` \| `rename` \| `delete` \| `set_theme` \| `suspend` \| `wake` \| `set_adblock` \| `set_warm`, default `"info"`), `space`, `name`, `profile`, `theme`, `enabled` | Inspects or manages Sedna Spaces (metadata, tab listing, creation, renaming, deletion, theme presets, sleeping/waking tabs, per-space adblock, and `set_warm` to keep a PA Space exempt from idle hibernation). |
 | `split` | `action` (`status` \| `join` \| `add` \| `remove` \| `set_layout` \| `separate`, default `"status"`), `tab`, `other_tab`, `layout` (`single` \| `cols2` \| `cols3` \| `main_stack` \| `grid2x2`), `side` (`left` \| `right`) | Inspects or controls split-pane layouts in the active window. |
 | `pins` | `action` (`list` \| `pin` \| `unpin` \| `favorite` \| `unfavorite` \| `folder_create` \| `folder_move` \| `folder_delete`, default `"list"`), `tab`, `folder_id`, `name`, `space` | Lists or manages pinned tabs, favorites, and pin folders in a Space. |
 | `history` | `action` (`recent` \| `search` \| `forget`, default `"recent"`), `query`, `url`, `limit` (`1`–`200`, default `20`) | Lists recent browsing history, searches history entries, or forgets a URL. |
 | `extensions` | `action` (`list` \| `info` \| `set_enabled` \| `pin`, default `"list"`), `id`, `enabled`, `pinned` | Lists installed Chrome extensions, inspects details, toggles enabled state, or pins/unpins in the toolbar. |
+| `auth` | `action` (`list` \| `status` \| `login` \| `fill`, default `"list"`), `id`, `domain`, `tab`, `field` (`username` \| `password` \| `totp`), `selector`, `timeout_ms` (`1000`–`120000`, default `15000`) | Profile-scoped Vault Broker with zero-plaintext handles (`{ id, domain, label, has_totp }`) and atomic CDP blind-fill sealing (`AuthSealGuard` blocks `eval`, `snapshot`, `network`, and `FastRouter` on the tab while filling via `Runtime.callFunctionOn` after top-level origin validation). Refuses `ephemeral` / `isolated` / private scopes and origin mismatches. |
 
 **Server instructions.** `sedna mcp` sends `tools::INSTRUCTIONS` on `initialize`
 describing the snapshot/ref loop, `script` and `batch` workflows, space

@@ -1147,6 +1147,7 @@ fn resolve_switch_space_target_validates_before_mutating() {
             favorites: Vec::new(),
             folders: Vec::new(),
             pins_collapsed: false,
+            keep_warm: false,
             profile: None,
         }]
     };

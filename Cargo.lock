@@ -4054,9 +4054,11 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "libc",
+ "ring",
  "rquickjs",
  "serde",
  "serde_json",
+ "ureq 2.12.1",
  "url",
 ]
 
@@ -4162,6 +4164,7 @@ dependencies = [
  "orbit-core",
  "ring",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
 ]

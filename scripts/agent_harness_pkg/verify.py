@@ -51,6 +51,7 @@ from .client import (
     result_image_b64,
     result_text,
 )
+from .pa_scaffolding import check_pa_scaffolding
 from .stats import compare_benchmarks, format_compare_table, summarize_samples
 
 PROTOCOL = 1
@@ -3479,6 +3480,7 @@ CHECKS: list[tuple[str, VerifyCheckFn]] = [
     ("agent-page-structure", check_agent_page_structure),
     ("agent-open-reuse", check_agent_open_reuse),
     ("tab-freeze-usability", check_tab_freeze_usability),
+    ("pa-scaffolding", check_pa_scaffolding),
 ]
 
 LEAK_CHECKS: list[tuple[str, VerifyCheckFn]] = [

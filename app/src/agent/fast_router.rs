@@ -443,6 +443,18 @@ impl FastRouter {
         {
             return false;
         }
+        if tools::is_tab_auth_sealed(entry.tab_id) {
+            self.send_immediate_error(
+                connection,
+                &conn,
+                request,
+                Error::new(
+                    orbit_agent::protocol::code::REFUSED,
+                    "Tab is temporarily sealed during a credential fill transaction.",
+                ),
+            );
+            return true;
+        }
         if Page::cached_pending_dialog(&entry.target_id).is_some() {
             return false;
         }

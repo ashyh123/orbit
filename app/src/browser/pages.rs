@@ -1186,6 +1186,7 @@ impl BrowserWindow {
                     saved.theme,
                 );
                 s.pins_collapsed = saved.pins_collapsed;
+                s.keep_warm = saved.keep_warm;
                 s.folders = super::folders::saved_folders(&saved.folders);
                 s.profile = saved.profile;
                 self.spaces.push(s);

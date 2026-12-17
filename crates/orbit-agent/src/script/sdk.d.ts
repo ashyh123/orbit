@@ -4,16 +4,20 @@ type Mode = "auto" | "trusted" | "fast";
 type Opts = object;
 declare const orbit: {
   // reuses tab on url unless new_tab: true
-  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string; profile_mode?: "ephemeral" | "persistent" | "clone_space"; source_space_id?: string; space?: string }): Promise<Page>;
+  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string; profile_mode?: "ephemeral" | "persistent" | "clone_space"; source_space_id?: string; space?: string; vault?: "none" | "read_only" }): Promise<Page>;
   tabs(): Promise<Page[]>; pages(): Promise<Page[]>; // same
   page(tabId: string): Page;
   spaces(): Promise<any>;
   switchSpace(space: string, reason: string): Promise<any>;
   takeOver(reason: string | Opts, space?: string | Opts): Promise<any>;
-  handOff(reason: string, opts?: { non_blocking?: boolean }): Promise<any>;
+  handOff(reason: string, opts?: { non_blocking?: boolean; kind?: string; tab?: Page | string }): Promise<any>;
   waitForControl(timeoutMsOrOpts?: number | { max_checks?: number; poll_interval_ms?: number; timeout_ms?: number }): Promise<{ resumed: boolean; text: string; checks?: number; max_checks?: number; should_stop?: boolean }>;
   release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[]; name?: string; present?: "notify" | "switch" | "silent" }): Promise<any>;
-  help(topic?: string): string; // orbit.help("more"): mouse, upload, cookies, network, cdp, pdf, webmcp, fs, space/split/pins/history/extensions/downloads/task/skill
+  context(opts?: string | { profile?: string; domain?: string; limit?: number }): Promise<{ spaces: any[]; profiles: string[]; domains: any[]; vault: any }>;
+  collect(urlOrUrls: string | string[], opts?: { mode?: "auto" | "page" | "apis" | "fetch"; profile?: string; profile_mode?: string; source_space_id?: string; vault?: "none" | "read_only"; auth?: "detect" | "handoff"; keep_open?: boolean; deliver?: { url: string; headers?: Opts; secret?: string; timeout_ms?: number; max_retries?: number } }): Promise<any>;
+  deliver(url: string, payload: any, opts?: { headers?: Opts; secret?: string; timeout_ms?: number; max_retries?: number }): any;
+  auth: { list(opts?: string | { domain?: string }): Promise<any>; status(): Promise<any> };
+  help(topic?: string): string; // orbit.help("more"): mouse, upload, cookies, network, cdp, pdf, webmcp, fs, auth, collect, deliver, space/split/pins/history/extensions/downloads/task/skill
 };
 declare class Page { // methods return Promise
   id: string; title?: string; url?: string; loading?: boolean; showing?: boolean; // props (not fns), auto-updated
@@ -47,6 +51,9 @@ declare class Page { // methods return Promise
   dialog(accept?: boolean, promptText?: string); // pass true or false after checking the message
   on(event: "dialog", fn: (d: any) => any): Page; once(event: "dialog", fn: (d: any) => any): Page; // inspect d.message() before deciding
   screenshot(opts?: Opts);
+  authState(): Promise<{ authenticated: boolean; state: string; reason: string; url: string; title: string }>;
+  ensureAuth(opts?: { credentialId?: string; autoLogin?: boolean; handoff?: boolean; reason?: string; kind?: string; timeout_ms?: number }): Promise<any>;
+  auth: { list(opts?: string | { domain?: string }): Promise<any>; status(): Promise<any>; login(id: string, opts?: Opts): Promise<any>; fill(id: string, field: "username" | "password" | "totp", opts?: Opts): Promise<any> };
 }
 declare function findRef(snapshot: string, query: string | RegExp): Ref | null;
 declare function findRefs(snapshot: string, query: string | RegExp): Ref[];

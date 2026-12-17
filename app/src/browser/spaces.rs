@@ -28,6 +28,8 @@ pub(super) struct Space {
     pub(super) last_active: Option<u64>,
     /// The pinned section is folded away, all but the tab showing.
     pub(super) pins_collapsed: bool,
+    /// Whether tabs in this space stay warm (exempt from idle sleep/freeze).
+    pub(super) keep_warm: bool,
     /// The folders its pinned tabs are in.
     pub(super) folders: Vec<folders::Folder>,
     /// The profile its tabs sign in with. `None` is the main one.
@@ -56,6 +58,7 @@ impl Space {
             favorites: Vec::new(),
             last_active: None,
             pins_collapsed: false,
+            keep_warm: false,
             folders: Vec::new(),
             profile: None,
             control: None,

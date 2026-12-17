@@ -81,6 +81,8 @@ pub struct SavedSpace<F = ()> {
     pub folders: Vec<SavedFolder>,
     /// Whether the pinned section is folded away.
     pub pins_collapsed: bool,
+    /// Whether tabs in this space stay warm (exempt from idle sleep/freeze).
+    pub keep_warm: bool,
     /// The profile its tabs sign in with. `None` is the main one.
     pub profile: Option<String>,
 }
@@ -270,6 +272,10 @@ pub fn read_spaces_with<F>(
                 .get("pins_collapsed")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            keep_warm: space
+                .get("keep_warm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             profile: text(space, "profile"),
         })
         .collect()
@@ -315,6 +321,7 @@ pub fn parse_spaces_only<F>(
                 favorites: Vec::new(),
                 folders: Vec::new(),
                 pins_collapsed: false,
+                keep_warm: false,
                 profile: None,
             }],
             0,
@@ -369,6 +376,7 @@ pub fn put_spaces<F>(prefs: &mut Map<String, Value>, spaces: &[SavedSpace<F>], c
                 "favorites": pins_json(&space.favorites),
                 "folders": folders_json(&space.folders),
                 "pins_collapsed": space.pins_collapsed,
+                "keep_warm": space.keep_warm,
                 "profile": space.profile,
             });
             if let Value::Object(known) = known {
@@ -673,5 +681,30 @@ mod tests {
         assert_eq!(state["profile"]["info_cache"], json!({}));
         assert!(!point_at_default(&mut state));
         assert!(!point_at_default(&mut json!({})));
+    }
+
+    #[test]
+    fn saved_space_keep_warm_round_trips_and_defaults_false() {
+        let mut prefs = object(json!({
+            "spaces": [
+                { "id": 1, "name": "DefaultWarmMissing" },
+                { "id": 2, "name": "ExplicitWarm", "keep_warm": true },
+            ],
+        }));
+        let (mut spaces, current) = parse_spaces(&prefs, identity, no_icon);
+        assert!(!spaces[0].keep_warm);
+        assert!(spaces[1].keep_warm);
+
+        spaces[0].keep_warm = true;
+        spaces[1].keep_warm = false;
+        put_spaces(&mut prefs, &spaces, current);
+
+        let saved = prefs["spaces"].as_array().unwrap();
+        assert_eq!(saved[0]["keep_warm"], json!(true));
+        assert_eq!(saved[1]["keep_warm"], json!(false));
+
+        let (again, _) = parse_spaces(&prefs, identity, no_icon);
+        assert!(again[0].keep_warm);
+        assert!(!again[1].keep_warm);
     }
 }

@@ -252,6 +252,18 @@ pub(crate) struct FinishOutcome {
     pub kept_tabs: Vec<u64>,
 }
 
+/// Isolation and profile-directory metadata for a space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpaceIsolationInfo {
+    pub is_private: bool,
+    pub is_agent_window: bool,
+    pub profile: Option<String>,
+    pub is_ephemeral: bool,
+    pub is_clone_space: bool,
+    pub vault_read_only: bool,
+    pub profile_dir: Option<PathBuf>,
+}
+
 /// Runtime control state attached to any `Space` currently driven by an
 /// external agent (either created for a task or claimed from the user).
 pub(super) struct SpaceControl {
@@ -279,6 +291,8 @@ pub(super) struct SpaceControl {
     /// Retired when `SpaceControl` is dropped: deleted once CEF has let go of
     /// it (see [`profiles::retire_clone_folder`]).
     pub(super) temp_profile_dir: Option<PathBuf>,
+    /// Whether the space's credential/cookie vault is read-only for the agent.
+    pub(super) vault_read_only: bool,
     /// Default profile name restored when switching back from a bound user space.
     pub(super) default_profile: Option<String>,
     /// The `allowed_domains` and `blocked_domains` the agent/policy declared,
@@ -501,6 +515,7 @@ impl SpaceControl {
             profile_mode,
             ephemeral_store,
             temp_profile_dir: None,
+            vault_read_only: false,
             default_profile,
             allowed_domains: None,
             started_at: Instant::now(),
@@ -3523,8 +3538,76 @@ impl BrowserWindow {
             "pinned_count": space.pinned_count(),
             "favorite_count": space.favorites.len(),
             "folder_count": space.folders.len(),
+            "keep_warm": space.keep_warm,
             "persisted": space_is_persisted(self.is_private(), self.is_agent(), space.should_persist()),
         }))
+    }
+
+    /// Enables or disables `keep_warm` for a space, persisting the change.
+    pub(crate) fn agent_space_set_warm(
+        &mut self,
+        space_id: u64,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let space = self
+            .spaces
+            .iter_mut()
+            .find(|s| s.id == space_id)
+            .ok_or_else(|| format!("No space with id {space_id}."))?;
+        space.keep_warm = enabled;
+        self.save_spaces(cx);
+        cx.notify();
+        Ok(enabled)
+    }
+
+    /// Marks an agent-controlled space's vault as read-only (e.g. `vault: "read_only"` on `CloneSpace`).
+    pub(crate) fn set_agent_vault_read_only(&mut self, space_id: Option<u64>, read_only: bool) {
+        let idx = match space_id {
+            Some(id) => self.space_index_of(id),
+            None => Some(self.current),
+        };
+        if let Some(control) = idx
+            .and_then(|i| self.spaces.get_mut(i))
+            .and_then(|s| s.control.as_mut())
+        {
+            control.vault_read_only = read_only;
+        }
+    }
+
+    /// Returns isolation and profile directory metadata for a space.
+    pub(crate) fn agent_space_isolation_info(&self, space_id: Option<u64>) -> SpaceIsolationInfo {
+        let is_private = self.is_private();
+        let is_agent_window = self.is_agent();
+        let space = match space_id {
+            Some(id) => self.spaces.iter().find(|s| s.id == id),
+            None => self.spaces.get(self.current),
+        };
+        let profile = space.and_then(|s| s.profile.clone());
+        let control = space.and_then(|s| s.control.as_ref());
+        let is_ephemeral = control.is_some_and(|c| c.profile_mode == AgentProfileMode::Ephemeral);
+        let is_clone_space =
+            control.is_some_and(|c| matches!(c.profile_mode, AgentProfileMode::CloneSpace(_)));
+        let vault_read_only = control.is_some_and(|c| c.vault_read_only);
+        let profile_dir = if is_private || is_ephemeral || is_agent_window {
+            None
+        } else if let Some(dir) = control.and_then(|c| c.temp_profile_dir.clone()) {
+            Some(dir)
+        } else {
+            crate::prefs::profile_dir().map(|root| match profile.as_deref() {
+                Some(name) if !name.is_empty() => root.join(profiles::folder_name(name)),
+                _ => root.join("Default"),
+            })
+        };
+        SpaceIsolationInfo {
+            is_private,
+            is_agent_window,
+            profile,
+            is_ephemeral,
+            is_clone_space,
+            vault_read_only,
+            profile_dir,
+        }
     }
 
     /// Creates a new persistent user space.
@@ -3862,6 +3945,7 @@ fn make_agent_space(
         favorites: Vec::new(),
         last_active: None,
         pins_collapsed: false,
+        keep_warm: false,
         folders: Vec::new(),
         profile,
         control,

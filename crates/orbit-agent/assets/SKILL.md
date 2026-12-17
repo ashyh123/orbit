@@ -58,8 +58,15 @@ When login, 2FA, CAPTCHA, a permission prompt, or payment blocks progress, call 
 
 Tell the user to open the Space, complete the step, click **Resume Agent** (**交回 Agent**), then reply. End the turn and leave the Space open. If waiting in place, check `(await orbit.waitForControl({ max_checks: 20, poll_interval_ms: 1000 })).resumed` (defaults: `20` checks / `1000` ms, or pass `timeout_ms` to override); on check-limit exhaustion, timeout, or `paused`, leave control with the user without retrying; once resumed, re-snapshot; on `stopped`, stop work on that Space.
 
+## PA scaffolding: context, auth, collect & webhooks
+
+- **Discover context**: `await orbit.context()` (or `sedna context`) composes `orbit.spaces()`, zero-Keychain cookie domain inventory (`orbit.cookiesDomains()`), and vault handles (`orbit.auth.list()`).
+- **Warm PA Space**: Keep long-lived PA Spaces exempt from idle tab/space sleep with `await orbit.space({ action: "set_warm", space, enabled: true })`.
+- **Zero-plaintext auth**: Never ask for or print passwords. Inspect auth state with `await p.authState()`, list/fill/login via `p.auth.list()`, `p.auth.status()`, `p.auth.login(id)`, `p.auth.fill(id, "username" | "password" | "totp")`, or run `await p.ensureAuth({ autoLogin: true })` (falls back to typed `orbit.handOff(reason, { kind, tab: p.id })` + `orbit.waitForControl()`).
+- **Collect & deliver**: `await orbit.collect(urlOrUrls, { mode: "auto" | "page" | "apis" | "fetch", auth: "detect" | "handoff", deliver: { url, secret? } })` gathers data and closes temp tabs. Send signed JSON webhooks (`X-Sedna-Signature-256: sha256=...`) with `orbit.deliver(url, payload, { headers?, secret? })`. CLI equivalents: `sedna context`, `sedna collect`, `sedna auth <list|status|login|fill>`, `sedna watch`.
+
 ## Reference
 
-More APIs: `orbit.help("topics")`, `orbit.help("more")`, or topics like `"network"`, `"upload"`, `"space"`, and `"webmcp"`. Reusable scripts live in `~/.sedna/skills/` (`sedna skill save|list|run|rm` or `orbit.skill(name, params)`). `sedna mcp` lists `script`, `hand_off`, and `wait_for_control` by default (`--full` for all tools, `--micro` for `script` alone). Run `sedna doctor` to check setup.
+More APIs: `orbit.help("topics")`, `orbit.help("more")`, or topics like `"network"`, `"upload"`, `"space"`, `"auth"`, `"collect"`, `"deliver"`, and `"webmcp"`. Reusable scripts live in `~/.sedna/skills/` (`sedna skill save|list|run|rm` or `orbit.skill(name, params)`). `sedna mcp` lists `script`, `hand_off`, and `wait_for_control` by default (`--full` for all tools, `--micro` for `script` alone). Run `sedna doctor` to check setup.
 
 [sedna-browser:skill] end of guide

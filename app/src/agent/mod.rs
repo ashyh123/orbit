@@ -663,26 +663,39 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
         })
         .flatten();
     let mut ownership_by_id: HashMap<u64, &'static str> = HashMap::new();
+    let mut keep_warm_by_id: HashMap<u64, bool> = HashMap::new();
     let mut window_by_space_id: HashMap<u64, String> = HashMap::new();
     let mut windows_summary: Vec<Value> = Vec::new();
     for handle in cx.window_stack().unwrap_or_else(|| cx.windows()) {
         let Some(win_handle) = handle.downcast::<crate::browser::BrowserWindow>() else {
             continue;
         };
-        let Ok(Some((win_id, current_space_id, spaces_info))) =
+        let Ok(Some((win_id, current_space_id, spaces_with_warm))) =
             win_handle.update(cx, |this, win, _| {
                 if !this.is_normal_human_window() {
                     return None;
                 }
                 let win_id = crate::window_chrome::window_number(win).map(|n| format!("w{n}"));
-                Some((win_id, this.current_space_id(), this.all_spaces_info()))
+                let spaces_with_warm: Vec<_> = this
+                    .all_spaces_info()
+                    .into_iter()
+                    .map(|(id, name, ownership, tab_count, _)| {
+                        let keep_warm = this
+                            .agent_space_info(id)
+                            .and_then(|v| v["keep_warm"].as_bool())
+                            .unwrap_or(false);
+                        (id, name, ownership, tab_count, keep_warm)
+                    })
+                    .collect();
+                Some((win_id, this.current_space_id(), spaces_with_warm))
             })
         else {
             continue;
         };
         let mut win_spaces = Vec::new();
-        for (id, name, ownership, tab_count, _) in spaces_info {
+        for (id, name, ownership, tab_count, keep_warm) in spaces_with_warm {
             ownership_by_id.insert(id, ownership.as_str());
+            keep_warm_by_id.insert(id, keep_warm);
             if let Some(ref wid) = win_id {
                 window_by_space_id.insert(id, wid.clone());
             }
@@ -692,6 +705,7 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
                 "level": "allowed",
                 "ownership": ownership.as_str(),
                 "tabs": tab_count,
+                "keep_warm": keep_warm,
             }));
         }
         if let Some(wid) = win_id {
@@ -707,16 +721,19 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
         "name": "Agents",
         "level": "allowed",
         "ownership": "agent",
+        "keep_warm": false,
     })];
     let mut lines = vec!["- Agents (yours; signed in nowhere)".to_string()];
     for (id, name) in crate::browser::space_names(cx) {
         let ownership = ownership_by_id.get(&id).copied().unwrap_or("user");
+        let keep_warm = keep_warm_by_id.get(&id).copied().unwrap_or(false);
         let window_id = window_by_space_id.get(&id).cloned();
         let mut entry = json!({
             "id": id.to_string(),
             "name": name,
             "level": "allowed",
             "ownership": ownership,
+            "keep_warm": keep_warm,
         });
         if let Some(ref wid) = window_id {
             entry["window_id"] = Value::String(wid.clone());
@@ -728,6 +745,7 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
             .unwrap_or_default();
         lines.push(format!("- {name} (id {id}; allowed{win_suffix})"));
     }
+    let profiles = scan_user_profiles();
     let (here, at) = match &current {
         Some((id, name)) => (id.to_string(), name.as_str()),
         None => ("agents".to_string(), "Agents"),
@@ -737,8 +755,48 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
         "text": lines.join("\n"),
         "spaces": listed,
         "windows": windows_summary,
+        "profiles": profiles,
         "current": here,
     })
+}
+
+fn scan_user_profiles() -> Vec<String> {
+    let Some(root) = crate::prefs::profile_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut profiles = Vec::new();
+    let mut has_main = false;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with('\0') || s.starts_with(orbit_core::profiles::AGENT_CLONE_PREFIX) {
+            continue;
+        }
+        if s == "Default" {
+            has_main = true;
+        } else if let Some(slug) = s.strip_prefix("profile-") {
+            if !slug.is_empty() && !slug.starts_with('\0') {
+                profiles.push(slug.to_string());
+            }
+        }
+    }
+    profiles.sort();
+    profiles.dedup();
+    if has_main {
+        profiles.insert(0, "Main".to_string());
+    }
+    profiles
 }
 
 /// Where `sedna` is, the program an agent runs to reach Sedna, for
