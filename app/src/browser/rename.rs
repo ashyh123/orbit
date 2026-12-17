@@ -17,11 +17,35 @@ use crate::i18n::t;
 /// How long a name can be. A row shows far less.
 const MAX_NAME: usize = 120;
 
+/// Normalizes a tab name or page title the same way `TextInput::set_text` does:
+/// strips line breaks, trims surrounding whitespace, and caps at `MAX_NAME` chars.
+pub(super) fn normalize_tab_name(text: &str) -> String {
+    let single_line: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    single_line.trim().chars().take(MAX_NAME).collect()
+}
+
 /// What a tab is called after its name was edited to `typed`: nothing of its
 /// own if that is empty, or just the title the page has anyway.
 fn name_from(typed: &str, page_title: &str) -> Option<String> {
-    let name: String = typed.trim().chars().take(MAX_NAME).collect();
-    (!name.is_empty() && name != page_title).then_some(name)
+    let name = normalize_tab_name(typed);
+    let title = normalize_tab_name(page_title);
+    (!name.is_empty() && name != title).then_some(name)
+}
+
+/// Decides whether settling an inline rename should update `tab.name`:
+/// `None` means leave `tab.name` untouched (cancelled, unchanged, or no-op).
+fn resolve_tab_rename(
+    keep: bool,
+    typed: &str,
+    initial: &str,
+    page_title: &str,
+    current_name: Option<&str>,
+) -> Option<Option<String>> {
+    if !keep || typed == initial {
+        return None;
+    }
+    let name = name_from(typed, page_title);
+    (current_name != name.as_deref()).then_some(name)
 }
 
 /// Decides whether `keystroke` should finish tab renaming: `Some(true)` to
@@ -49,8 +73,8 @@ impl BrowserWindow {
             .menus
             .tab_edit
             .as_ref()
-            .filter(|(editing, _)| *editing == id)
-            .map(|(_, edit)| edit.clone());
+            .filter(|(editing, _, _)| *editing == id)
+            .map(|(_, edit, _)| edit.clone());
         match edit {
             Some(edit) => div()
                 .id("tab-name")
@@ -89,7 +113,7 @@ impl BrowserWindow {
         self.menus
             .tab_edit
             .as_ref()
-            .is_some_and(|(editing, _)| *editing == id)
+            .is_some_and(|(editing, _, _)| *editing == id)
     }
 
     /// Typing a name ends when the keyboard goes somewhere else, however it
@@ -120,28 +144,40 @@ impl BrowserWindow {
             &self.menus.tab_edit_focus,
             cx,
         );
-        self.menus.tab_edit = Some((id, name));
+        let initial = name.read(cx).text().to_string();
+        self.menus.tab_edit = Some((id, name, initial));
         window.focus(&self.menus.tab_edit_focus, cx);
         cx.notify();
     }
 
     /// Ends the typing. With `keep` what was typed becomes the tab's name.
     fn settle_tab_rename(&mut self, keep: bool, cx: &mut Context<Self>) {
-        let Some((id, edit)) = self.menus.tab_edit.take() else {
+        let Some((id, edit, initial)) = self.menus.tab_edit.take() else {
             return;
         };
-        let title = self.all_tabs().find(|tab| tab.id == id);
-        let title = title.map(|tab| tab.title(cx)).unwrap_or_default();
-        let name = name_from(edit.read(cx).text(), &title);
-        let mut pinned = false;
-        if let Some(tab) = self.tab_mut(id).filter(|tab| keep && tab.name != name) {
-            tab.name = name;
-            pinned = tab.pinned;
+        let typed = edit.read(cx).text().to_string();
+        if !keep || typed == initial {
+            cx.notify();
+            return;
         }
-        // A Today tab's name goes with the session, which follows every
-        // change to the window by itself.
-        if pinned {
-            self.save_spaces(cx);
+        let (title, current_name) = self
+            .all_tabs()
+            .find(|tab| tab.id == id)
+            .map(|tab| (tab.title(cx), tab.name.clone()))
+            .unwrap_or_default();
+        if let Some(new_name) =
+            resolve_tab_rename(keep, &typed, &initial, &title, current_name.as_deref())
+        {
+            let mut pinned = false;
+            if let Some(tab) = self.tab_mut(id) {
+                tab.name = new_name;
+                pinned = tab.pinned;
+            }
+            // A Today tab's name goes with the session, which follows every
+            // change to the window by itself.
+            if pinned {
+                self.save_spaces(cx);
+            }
         }
         cx.notify();
     }
@@ -164,7 +200,7 @@ impl BrowserWindow {
             .menus
             .tab_edit
             .as_ref()
-            .is_some_and(|(_, edit)| edit.read(cx).is_composing());
+            .is_some_and(|(_, edit, _)| edit.read(cx).is_composing());
         if let Some(keep) = tab_edit_key_outcome(&event.keystroke, composing) {
             cx.stop_propagation();
             self.finish_tab_rename(keep, window, cx);
@@ -193,6 +229,40 @@ mod tests {
     fn a_name_has_a_limit() {
         let name = name_from(&"é".repeat(MAX_NAME + 40), "").unwrap();
         assert_eq!(name.chars().count(), MAX_NAME);
+    }
+
+    #[test]
+    fn long_ascii_and_multibyte_page_titles_do_not_lock_custom_name() {
+        let long_ascii = "a".repeat(MAX_NAME + 50);
+        let truncated_ascii: String = long_ascii.chars().take(MAX_NAME).collect();
+        assert_eq!(name_from(&truncated_ascii, &long_ascii), None);
+        assert_eq!(name_from(&long_ascii, &long_ascii), None);
+
+        let long_utf8 = "é".repeat(MAX_NAME + 40);
+        let truncated_utf8: String = long_utf8.chars().take(MAX_NAME).collect();
+        assert_eq!(name_from(&truncated_utf8, &long_utf8), None);
+    }
+
+    #[test]
+    fn multiline_and_whitespace_titles_normalize_before_comparing() {
+        let raw_title = "  Inbox\r\n (3)\n  ";
+        let input_after_set_text = "  Inbox (3)  ";
+        assert_eq!(name_from(input_after_set_text, raw_title), None);
+        assert_eq!(normalize_tab_name(raw_title), "Inbox (3)");
+    }
+
+    #[test]
+    fn unchanged_blur_keeps_tab_name_none() {
+        let raw_title = "Long\nTitle ".repeat(20);
+        let prefilled = raw_title.replace(['\r', '\n'], "");
+        assert_eq!(
+            resolve_tab_rename(true, &prefilled, &prefilled, &raw_title, None),
+            None
+        );
+        assert_eq!(
+            resolve_tab_rename(false, "Custom", &prefilled, &raw_title, None),
+            None
+        );
     }
 
     #[test]

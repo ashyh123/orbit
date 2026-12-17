@@ -81,6 +81,48 @@ fn overview_display_order(spaces: &[Space]) -> Vec<usize> {
     overview_display_order_by_tiers(spaces.iter().map(overview_space_tier))
 }
 
+/// Picks `"<prefix> N"` starting from `existing_names.len() + 1` and skipping
+/// any name already in use (after trimming).
+pub(super) fn next_default_space_name<I, S>(existing_names: I, prefix: &str) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let existing: Vec<String> = existing_names
+        .into_iter()
+        .map(|s| s.as_ref().trim().to_string())
+        .collect();
+    let mut n = existing.len() + 1;
+    loop {
+        let candidate = format!("{prefix} {n}");
+        if !existing.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Picks the first preset theme starting at `start_idx` not already used by
+/// `existing_themes`, falling back to `start_idx % presets.len()` when all
+/// presets are taken.
+pub(super) fn next_unused_space_theme<'a>(
+    existing_themes: impl IntoIterator<Item = &'a SpaceTheme>,
+    start_idx: usize,
+) -> SpaceTheme {
+    let presets = crate::style::theme_presets();
+    if presets.is_empty() {
+        return crate::style::theme_preset(start_idx);
+    }
+    let existing: Vec<&SpaceTheme> = existing_themes.into_iter().collect();
+    for offset in 0..presets.len() {
+        let idx = (start_idx + offset) % presets.len();
+        if !existing.iter().any(|theme| *theme == &presets[idx]) {
+            return presets[idx].clone();
+        }
+    }
+    presets[start_idx % presets.len()].clone()
+}
+
 impl BrowserWindow {
     pub(super) fn toggle_spaces_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_spaces_overview_with_capture(window, cx);
@@ -245,16 +287,12 @@ impl BrowserWindow {
 
     pub(super) fn create_quick_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_idx = self.spaces.len();
-        let presets_len = crate::style::theme_presets().len().max(1);
-        let space = Space::new(
-            crate::prefs::new_space_id(),
-            crate::i18n::tf(
-                || format!("空间 {}", new_idx + 1),
-                || format!("Space {}", new_idx + 1),
-            ),
-            "",
-            crate::style::theme_preset(new_idx % presets_len),
+        let name = next_default_space_name(
+            self.spaces.iter().map(|s| s.name.as_str()),
+            crate::i18n::t("空间", "Space"),
         );
+        let theme = next_unused_space_theme(self.spaces.iter().map(|s| &s.theme), new_idx);
+        let space = Space::new(crate::prefs::new_space_id(), name, "", theme);
         self.spaces.push(space);
         self.save_spaces(cx);
         self.close_spaces_overview(window, cx);
@@ -1226,5 +1264,31 @@ mod tests {
         crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
             assert_eq!(step_count_label(3, None).as_deref(), Some("3 步"));
         });
+    }
+
+    #[test]
+    fn deleting_middle_space_avoids_duplicate_name_and_theme_on_next_create() {
+        let mut spaces = vec![
+            Space::new(1, "Space 1", "", theme_preset(0)),
+            Space::new(2, "Space 2", "", theme_preset(1)),
+            Space::new(3, "Space 3", "", theme_preset(2)),
+        ];
+        for id in [4u64, 5u64] {
+            let idx = spaces.len();
+            let name = next_default_space_name(spaces.iter().map(|s| s.name.as_str()), "Space");
+            let theme = next_unused_space_theme(spaces.iter().map(|s| &s.theme), idx);
+            spaces.push(Space::new(id, name, "", theme));
+        }
+        assert_eq!(spaces[3].name, "Space 4");
+        assert_eq!(spaces[4].name, "Space 5");
+
+        // Delete Space 4, leaving Space 5 behind.
+        spaces.remove(3);
+        let idx = spaces.len();
+        let next_name = next_default_space_name(spaces.iter().map(|s| s.name.as_str()), "Space");
+        let next_theme = next_unused_space_theme(spaces.iter().map(|s| &s.theme), idx);
+
+        assert_eq!(next_name, "Space 6");
+        assert!(spaces.iter().all(|s| s.theme != next_theme));
     }
 }
