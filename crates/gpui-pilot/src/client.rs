@@ -22,6 +22,7 @@ pub struct SocketClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
+    poisoned: bool,
     pub default_method: String,
 }
 
@@ -42,6 +43,7 @@ impl SocketClient {
             reader: BufReader::new(stream),
             writer,
             next_id: 1,
+            poisoned: false,
             default_method: default_method.into(),
         })
     }
@@ -60,6 +62,11 @@ impl SocketClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, PilotError> {
+        if self.poisoned {
+            return Err(PilotError::disconnected(
+                "connection poisoned after prior timeout or framing error",
+            ));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -79,27 +86,50 @@ impl SocketClient {
         }
 
         let res = (|| {
-            self.writer
+            if let Err(e) = self
+                .writer
                 .write_all(line.as_bytes())
                 .and_then(|_| self.writer.flush())
-                .map_err(|e| PilotError::disconnected(format!("socket write failed: {e}")))?;
+            {
+                self.poisoned = true;
+                return Err(PilotError::disconnected(format!(
+                    "socket write failed: {e}"
+                )));
+            }
 
             let mut resp_line = String::new();
-            let n = self.reader.read_line(&mut resp_line).map_err(|e| {
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) {
-                    PilotError::failed("timed out waiting for reply")
-                } else {
-                    PilotError::disconnected(format!("socket read failed: {e}"))
+            let n = match self.reader.read_line(&mut resp_line) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.poisoned = true;
+                    return if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) {
+                        Err(PilotError::disconnected("timed out waiting for reply"))
+                    } else {
+                        Err(PilotError::disconnected(format!("socket read failed: {e}")))
+                    };
                 }
-            })?;
+            };
             if n == 0 {
+                self.poisoned = true;
                 return Err(PilotError::disconnected("peer closed connection"));
             }
-            let resp: Value = serde_json::from_str(resp_line.trim())
-                .map_err(|e| PilotError::failed(format!("invalid JSON reply: {e}")))?;
+            if !resp_line.ends_with('\n') {
+                self.poisoned = true;
+                return Err(PilotError::disconnected("unterminated reply line"));
+            }
+            let resp: Value = serde_json::from_str(resp_line.trim()).map_err(|e| {
+                self.poisoned = true;
+                PilotError::disconnected(format!("invalid JSON reply: {e}"))
+            })?;
+            if resp.get("id").and_then(Value::as_u64) != Some(id) {
+                self.poisoned = true;
+                return Err(PilotError::disconnected(format!(
+                    "reply id mismatch: expected {id}"
+                )));
+            }
             if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
                 let code_str = err.get("code").and_then(Value::as_str).unwrap_or("failed");
                 let msg = err
@@ -251,6 +281,7 @@ impl Session {
             Err(err) => {
                 if is_transport_error(&err) || err.message == "timed out waiting for reply" {
                     self.transport_failed = true;
+                    self.frame = None;
                 }
                 Err(err)
             }
@@ -279,7 +310,12 @@ impl Session {
             }
             let params = self.with_window(json!({ "op": "observe", "capture": capture }));
             let res = self.call_ui_with_timeout(params, Some(remaining))?;
-            if res.get("ready").and_then(Value::as_bool) != Some(true) {
+            let Some(ready) = res.get("ready").and_then(Value::as_bool) else {
+                self.transport_failed = true;
+                self.frame = None;
+                return Err(PilotError::failed("Unexpected response shape for observe"));
+            };
+            if !ready {
                 return Ok(None);
             }
             if let Some((surf, prev_frame)) = after {
@@ -354,8 +390,20 @@ impl Session {
         })
     }
 
+    fn list_windows_raw(&mut self) -> Result<Value, PilotError> {
+        let res = self.call_ui(json!({ "op": "list_windows" }))?;
+        if res.get("windows").and_then(Value::as_array).is_none() {
+            self.transport_failed = true;
+            self.frame = None;
+            return Err(PilotError::failed(
+                "Unexpected response shape for list_windows",
+            ));
+        }
+        Ok(res)
+    }
+
     pub fn windows(&mut self) -> Result<Value, PilotError> {
-        let mut res = self.call_ui(json!({ "op": "list_windows" }))?;
+        let mut res = self.list_windows_raw()?;
         if let Some(obj) = res.as_object_mut() {
             obj.insert("selected_window".to_owned(), json!(self.selected_window));
         }
@@ -377,7 +425,7 @@ impl Session {
             })?),
         };
         if let Some(id) = target {
-            let listing = self.call_ui(json!({ "op": "list_windows" }))?;
+            let listing = self.list_windows_raw()?;
             let found = listing
                 .get("windows")
                 .and_then(Value::as_array)
@@ -553,7 +601,7 @@ impl Session {
         if let Err(err) = post {
             if err.code == code::STALE_REF {
                 if let Some(pinned) = self.selected_window {
-                    let listing = self.call_ui(json!({ "op": "list_windows" }))?;
+                    let listing = self.list_windows_raw()?;
                     let still_open = listing
                         .get("windows")
                         .and_then(Value::as_array)
@@ -898,5 +946,283 @@ impl LazySession {
             self.needs_reconnect = true;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(prefix: &str, ext: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "gpui-pilot-client-{prefix}-{}-{seq}{ext}",
+            std::process::id()
+        ))
+    }
+
+    fn spawn_mock_server<F>(name: &str, handler: F) -> (PathBuf, thread::JoinHandle<()>)
+    where
+        F: FnOnce(UnixStream) + Send + 'static,
+    {
+        let sock = temp_path(name, ".sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind mock socket");
+        let handle = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handler(stream);
+            }
+        });
+        (sock, handle)
+    }
+
+    fn read_req(reader: &mut BufReader<UnixStream>) -> Option<Value> {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        serde_json::from_str(line.trim()).ok()
+    }
+
+    fn write_resp(writer: &mut UnixStream, resp: Value) {
+        let mut s = serde_json::to_string(&resp).unwrap();
+        s.push('\n');
+        let _ = writer.write_all(s.as_bytes());
+        let _ = writer.flush();
+    }
+
+    fn sample_frame(frame_num: u64) -> Value {
+        json!({
+            "ready": true,
+            "window": 1,
+            "surface": 10,
+            "frame": frame_num,
+            "layer": "primary",
+            "focus": "url-bar",
+            "state": {},
+            "nodes": [
+                {
+                    "id": "btn",
+                    "key": "btn",
+                    "role": "Button",
+                    "label": "Go",
+                    "token": 42,
+                    "bounds": { "x": 10.0, "y": 10.0, "w": 40.0, "h": 24.0 },
+                    "visible": true,
+                    "enabled": true,
+                    "focused": false,
+                    "hit": true
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn timeout_poisons_connection_even_after_late_reply() {
+        let (sock, handle) = spawn_mock_server("timeout-poison", |stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let req1 = read_req(&mut reader).unwrap();
+            let id1 = req1["id"].as_u64().unwrap();
+            // Delay longer than the client's 30ms timeout, then send a late complete reply.
+            thread::sleep(Duration::from_millis(90));
+            write_resp(&mut writer, json!({ "id": id1, "result": sample_frame(1) }));
+            // Keep socket open briefly to ensure client does not send a second request.
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let mut client = SocketClient::connect(&sock, "dev_verify_ui").unwrap();
+        let err1 = client
+            .call_with_timeout(
+                "dev_verify_ui",
+                json!({ "op": "observe", "capture": false }),
+                Some(Duration::from_millis(30)),
+            )
+            .unwrap_err();
+        assert_eq!(err1.code, code::DISCONNECTED);
+        assert!(client.poisoned);
+
+        // Wait past the late reply, then verify subsequent call is rejected immediately as poisoned.
+        thread::sleep(Duration::from_millis(100));
+        let err2 = client.call_ui(json!({ "op": "list_windows" })).unwrap_err();
+        assert_eq!(err2.code, code::DISCONNECTED);
+        assert!(err2.message.contains("poisoned"));
+
+        handle.join().unwrap();
+        let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn partial_unterminated_line_poisons_connection() {
+        let (sock, handle) = spawn_mock_server("partial-line", |stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let _req = read_req(&mut reader).unwrap();
+            // Write partial JSON without trailing newline and close socket.
+            let _ = writer.write_all(br#"{"id":1,"result":{"ready":true}"#);
+            let _ = writer.flush();
+        });
+
+        let mut client = SocketClient::connect(&sock, "dev_verify_ui").unwrap();
+        let err1 = client.call_ui(json!({ "op": "list_windows" })).unwrap_err();
+        assert_eq!(err1.code, code::DISCONNECTED);
+        assert!(client.poisoned);
+
+        let err2 = client.call_ui(json!({ "op": "list_windows" })).unwrap_err();
+        assert_eq!(err2.code, code::DISCONNECTED);
+        assert!(err2.message.contains("poisoned"));
+
+        handle.join().unwrap();
+        let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn mismatched_reply_id_poisons_connection() {
+        let (sock, handle) = spawn_mock_server("id-mismatch", |stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let req = read_req(&mut reader).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            write_resp(
+                &mut writer,
+                json!({ "id": id + 99, "result": { "windows": [] } }),
+            );
+        });
+
+        let mut client = SocketClient::connect(&sock, "dev_verify_ui").unwrap();
+        let err1 = client.call_ui(json!({ "op": "list_windows" })).unwrap_err();
+        assert_eq!(err1.code, code::DISCONNECTED);
+        assert!(client.poisoned);
+
+        let err2 = client.call_ui(json!({ "op": "list_windows" })).unwrap_err();
+        assert_eq!(err2.code, code::DISCONNECTED);
+        assert!(err2.message.contains("poisoned"));
+
+        handle.join().unwrap();
+        let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn windows_rejects_snapshot_shape_without_leaking_fields() {
+        let (sock, handle) = spawn_mock_server("windows-shape", |stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let req1 = read_req(&mut reader).unwrap();
+            write_resp(
+                &mut writer,
+                json!({
+                    "id": req1["id"],
+                    "result": {
+                        "ready": true,
+                        "nodes": [{ "id": "secret-node" }],
+                        "screenshot": "001.png"
+                    }
+                }),
+            );
+        });
+
+        let out_dir = temp_path("windows-shape-out", "");
+        let client = SocketClient::connect(&sock, "dev_verify_ui").unwrap();
+        let mut session = Session::new(client, out_dir.clone()).unwrap();
+        let err = session.windows().unwrap_err();
+        assert_eq!(err.code, code::FAILED);
+        assert!(!err.message.contains("nodes"));
+        assert!(!err.message.contains("screenshot"));
+        assert!(!err.message.contains("secret-node"));
+        assert!(session.transport_broken());
+
+        handle.join().unwrap();
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn request_after_timeout_skips_dirty_evidence_and_replace_client_preserves_trace() {
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let (sock1, handle1) = spawn_mock_server("session-timeout-1", move |stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            // 1..3. Initial snapshot: settle() (2 observes) + final observe()
+            for _ in 0..3 {
+                if let Some(req) = read_req(&mut reader) {
+                    req_count_srv.fetch_add(1, Ordering::SeqCst);
+                    write_resp(
+                        &mut writer,
+                        json!({ "id": req["id"], "result": sample_frame(1) }),
+                    );
+                }
+            }
+            // 4. expect -> observe_until times out on server
+            if let Some(_req) = read_req(&mut reader) {
+                req_count_srv.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(120));
+            }
+            // Drain any unexpected extra requests (there should be none!)
+            while read_req(&mut reader).is_some() {
+                req_count_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let out_dir = temp_path("session-trace-out", "");
+        let client1 = SocketClient::connect(&sock1, "dev_verify_ui").unwrap();
+        let mut session = Session::new(client1, out_dir.clone()).unwrap();
+
+        // Populate initial frame via observe.
+        let snap = session.request(json!({ "op": "snapshot" }));
+        assert_eq!(snap["ok"], true);
+        assert_eq!(session.trace.len(), 1);
+
+        // Expect with short timeout triggers read timeout -> transport_failed = true,
+        // frame = None, and failure evidence observe MUST be skipped.
+        let exp = session.request(json!({
+            "op": "expect",
+            "layer": "modal",
+            "timeout": 0.04
+        }));
+        assert_eq!(exp["ok"], false);
+        assert_eq!(exp["code"], code::DISCONNECTED);
+        assert!(exp.get("evidence_error").is_none());
+        assert!(session.transport_broken());
+        assert!(session.frame.is_none());
+        assert_eq!(session.trace.len(), 2);
+
+        // Reconnect via replace_client (drops sock1 client so server drain loop exits) and verify trace is preserved.
+        let (sock2, handle2) = spawn_mock_server("session-timeout-2", |stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            if let Some(req) = read_req(&mut reader) {
+                write_resp(
+                    &mut writer,
+                    json!({ "id": req["id"], "result": { "windows": [{ "window": 1 }] } }),
+                );
+            }
+        });
+        let client2 = SocketClient::connect(&sock2, "dev_verify_ui").unwrap();
+        session.replace_client(client2);
+
+        handle1.join().unwrap();
+        // Exactly 4 requests hit sock1: 3 for snapshot (settle + observe) + 1 timed-out expect observe (no evidence observe).
+        assert_eq!(req_count.load(Ordering::SeqCst), 4);
+        let _ = fs::remove_file(&sock1);
+
+        assert!(!session.transport_broken());
+        assert_eq!(session.trace.len(), 2);
+
+        let win = session.request(json!({ "op": "windows" }));
+        assert_eq!(win["ok"], true);
+        assert_eq!(session.trace.len(), 3);
+        assert_eq!(win["step"], 3);
+
+        handle2.join().unwrap();
+        let _ = fs::remove_file(&sock2);
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
