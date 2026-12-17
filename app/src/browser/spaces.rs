@@ -435,6 +435,7 @@ impl BrowserWindow {
         gpui_cef::perf::signpost_begin(switch_signpost_id, "space_switch");
         self.close_find(window, cx);
         self.close_space_editor(window, cx);
+        self.reset_sidebar_filter(window, cx);
         let direction = if index > self.current { 1. } else { -1. };
         self.spaces[self.current].last_active = self.active;
         self.float_videos_showing(cx);

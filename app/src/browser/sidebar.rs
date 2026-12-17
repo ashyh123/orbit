@@ -249,6 +249,46 @@ pub(super) fn collect_recent_candidates_from_sources(
     records
 }
 
+pub(super) fn sidebar_filter_clear_label(has_text: bool) -> &'static str {
+    if has_text {
+        t("清空筛选条件", "Clear filter")
+    } else {
+        t("关闭筛选", "Close filter")
+    }
+}
+
+pub(super) fn reset_sidebar_filter_state<T>(
+    filter_input: &mut Option<T>,
+    filter_text: &mut String,
+) -> bool {
+    let had_filter = filter_input.is_some() || !filter_text.is_empty();
+    *filter_input = None;
+    filter_text.clear();
+    had_filter
+}
+
+pub(super) fn should_show_empty_filter_state(
+    filtering: bool,
+    has_matching_tabs: bool,
+    has_matching_tasks: bool,
+    has_matching_recent: bool,
+) -> bool {
+    filtering && !has_matching_tabs && !has_matching_tasks && !has_matching_recent
+}
+
+fn task_matches_query(task: &super::agent::ActiveAgentTask, query: &str) -> bool {
+    task.task_title.to_lowercase().contains(query)
+        || task.agent_name.to_lowercase().contains(query)
+        || task.doing.to_lowercase().contains(query)
+        || task.last_step.to_lowercase().contains(query)
+}
+
+fn task_history_matches_query(entry: &crate::task_history::TaskRunRecord, query: &str) -> bool {
+    entry.title.to_lowercase().contains(query)
+        || entry.agent_name.to_lowercase().contains(query)
+        || entry.summary.to_lowercase().contains(query)
+}
+
 fn sidebar_footer_pill(
     id: &'static str,
     aria_label: &'static str,
@@ -599,6 +639,27 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    pub(super) fn reset_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !reset_sidebar_filter_state(
+            &mut self.sidebar.sidebar_filter_input,
+            &mut self.sidebar.sidebar_filter,
+        ) {
+            return;
+        }
+        if self.sidebar.sidebar_filter_focus.is_focused(window) {
+            window.focus(&self.root_focus, cx);
+        }
+    }
+
+    pub(super) fn clear_sidebar_filter_query(&mut self, cx: &mut Context<Self>) {
+        if let Some(input) = self.sidebar.sidebar_filter_input.clone() {
+            input.update(cx, |input, cx| input.set_text("", false, cx));
+        } else {
+            self.sidebar.sidebar_filter.clear();
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_sidebar_filter_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let input = self.sidebar.sidebar_filter_input.clone()?;
         let has_text = !input.read(cx).text().is_empty();
@@ -638,7 +699,7 @@ impl BrowserWindow {
                     div()
                         .id("sidebar-filter-clear")
                         .role(Role::Button)
-                        .aria_label(t("关闭筛选", "Close filter"))
+                        .aria_label(sidebar_filter_clear_label(has_text))
                         .flex()
                         .flex_shrink_0()
                         .items_center()
@@ -1120,13 +1181,15 @@ impl BrowserWindow {
             (Vec::new(), Vec::new())
         } else {
             let profile = profile_key(self.space().profile.as_deref());
+            let history_limit = if filter_query.is_some() { 200 } else { 10 };
+            let archived_limit = if filter_query.is_some() { 50 } else { 8 };
             let history = crate::history::History::global(cx)
                 .read(cx)
-                .recent(&profile, 10)
+                .recent(&profile, history_limit)
                 .into_iter()
                 .map(|entry| (entry.url, entry.title))
                 .collect();
-            let archived = crate::archive::recent(8)
+            let archived = crate::archive::recent(archived_limit)
                 .into_iter()
                 .map(|item| (item.url, item.title))
                 .collect();
@@ -1172,19 +1235,14 @@ impl BrowserWindow {
             crate::task_history::current().recent(5).to_vec()
         };
 
-        if !agents_enabled && all_active.is_empty() && all_history.is_empty() {
+        if !filtering && !agents_enabled && all_active.is_empty() && all_history.is_empty() {
             return self.render_recent_records(cx);
         }
 
         let active: Vec<super::agent::ActiveAgentTask> = if filtering {
             all_active
                 .into_iter()
-                .filter(|task| {
-                    task.task_title.to_lowercase().contains(&query)
-                        || task.agent_name.to_lowercase().contains(&query)
-                        || task.doing.to_lowercase().contains(&query)
-                        || task.last_step.to_lowercase().contains(&query)
-                })
+                .filter(|task| task_matches_query(task, &query))
                 .collect()
         } else {
             all_active
@@ -1192,22 +1250,16 @@ impl BrowserWindow {
         let history: Vec<crate::task_history::TaskRunRecord> = if filtering {
             all_history
                 .into_iter()
-                .filter(|entry| {
-                    entry.title.to_lowercase().contains(&query)
-                        || entry.agent_name.to_lowercase().contains(&query)
-                        || entry.summary.to_lowercase().contains(&query)
-                })
+                .filter(|entry| task_history_matches_query(entry, &query))
                 .collect()
         } else {
             all_history
         };
 
-        if active.is_empty() && history.is_empty() {
-            return None;
-        }
-
-        if active.is_empty() {
-            return Some(
+        let task_section = if active.is_empty() && history.is_empty() {
+            None
+        } else if active.is_empty() {
+            Some(
                 div()
                     .flex()
                     .flex_col()
@@ -1218,182 +1270,204 @@ impl BrowserWindow {
                     .border_color(rgba(colors().stroke))
                     .child(self.render_task_history_drawer(&history, filtering, cx))
                     .into_any_element(),
-            );
-        }
-
-        let blocked_count = active
-            .iter()
-            .filter(|task| task.needs_user || task.pending_approval)
-            .count();
-        let active_count = active.len();
-        let accent = if blocked_count > 0 {
-            super::agent::AGENT_WAIT
-        } else {
-            super::agent::AGENT_AURORA_A
-        };
-        let header_label = if blocked_count > 0 {
-            tf(
-                || format!("待处理（{blocked_count}）"),
-                || format!("Needs Attention ({blocked_count})"),
             )
         } else {
-            tf(
-                || format!("任务动态（{active_count}）"),
-                || format!("Active Tasks ({active_count})"),
-            )
-        };
-        let expanded = self.sidebar.task_slot_expanded || filtering;
+            let blocked_count = active
+                .iter()
+                .filter(|task| task.needs_user || task.pending_approval)
+                .count();
+            let active_count = active.len();
+            let accent = if blocked_count > 0 {
+                super::agent::AGENT_WAIT
+            } else {
+                super::agent::AGENT_AURORA_A
+            };
+            let header_label = if blocked_count > 0 {
+                tf(
+                    || format!("待处理（{blocked_count}）"),
+                    || format!("Needs Attention ({blocked_count})"),
+                )
+            } else {
+                tf(
+                    || format!("任务动态（{active_count}）"),
+                    || format!("Active Tasks ({active_count})"),
+                )
+            };
+            let expanded = self.sidebar.task_slot_expanded || filtering;
 
-        let header = div()
-            .id("task-slot-toggle")
-            .role(Role::Button)
-            .aria_label(t("展开或收起任务动态", "Toggle active agent tasks"))
-            .h(px(26.))
-            .px(px(6.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(colors().glass_hover)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar.task_slot_expanded = !this.sidebar.task_slot_expanded;
-                cx.notify();
-            }))
-            .child(icon(
-                if expanded {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                rgba(accent),
-            ))
-            .child(div().size(px(6.)).rounded_full().bg(rgba(accent)))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(accent))
-                    .child(header_label),
-            );
+            let header = div()
+                .id("task-slot-toggle")
+                .role(Role::Button)
+                .aria_label(t("展开或收起任务动态", "Toggle active agent tasks"))
+                .h(px(26.))
+                .px(px(6.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(colors().glass_hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar.task_slot_expanded = !this.sidebar.task_slot_expanded;
+                    cx.notify();
+                }))
+                .child(icon(
+                    if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    rgba(accent),
+                ))
+                .child(div().size(px(6.)).rounded_full().bg(rgba(accent)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(accent))
+                        .child(header_label),
+                );
 
-        let cards: Vec<_> = active
-            .into_iter()
-            .map(|task| {
-                let space_id = task.space_id;
-                let blocked = task.needs_user || task.pending_approval;
-                let detail = if !task.doing.trim().is_empty() {
-                    task.doing.to_string()
-                } else if !task.last_step.trim().is_empty() {
-                    task.last_step.to_string()
-                } else {
-                    task.agent_name.clone()
-                };
-                let step_badge = (task.step_count > 0).then(|| match task.step_total {
-                    Some(total) => format!("{}/{}", task.step_count, total),
-                    None => task.step_count.to_string(),
-                });
-                let border = if blocked {
-                    super::agent::with_alpha(super::agent::AGENT_WAIT, 0x80)
-                } else {
-                    colors().stroke
-                };
-                let bg = if blocked {
-                    super::agent::with_alpha(super::agent::AGENT_WAIT, 0x16)
-                } else {
-                    colors().glass
-                };
-                let dot = if blocked {
-                    super::agent::AGENT_WAIT
-                } else if task.is_paused {
-                    colors().text_faint
-                } else {
-                    super::agent::AGENT_AURORA_A
-                };
+            let cards: Vec<_> = active
+                .into_iter()
+                .map(|task| {
+                    let space_id = task.space_id;
+                    let blocked = task.needs_user || task.pending_approval;
+                    let detail = if !task.doing.trim().is_empty() {
+                        task.doing.to_string()
+                    } else if !task.last_step.trim().is_empty() {
+                        task.last_step.to_string()
+                    } else {
+                        task.agent_name.clone()
+                    };
+                    let step_badge = (task.step_count > 0).then(|| match task.step_total {
+                        Some(total) => format!("{}/{}", task.step_count, total),
+                        None => task.step_count.to_string(),
+                    });
+                    let border = if blocked {
+                        super::agent::with_alpha(super::agent::AGENT_WAIT, 0x80)
+                    } else {
+                        colors().stroke
+                    };
+                    let bg = if blocked {
+                        super::agent::with_alpha(super::agent::AGENT_WAIT, 0x16)
+                    } else {
+                        colors().glass
+                    };
+                    let dot = if blocked {
+                        super::agent::AGENT_WAIT
+                    } else if task.is_paused {
+                        colors().text_faint
+                    } else {
+                        super::agent::AGENT_AURORA_A
+                    };
+                    div()
+                        .id(ElementId::NamedInteger(
+                            "sidebar-agent-task".into(),
+                            space_id,
+                        ))
+                        .role(Role::Button)
+                        .aria_label(task.task_title.clone())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(border))
+                        .bg(rgba(bg))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(colors().glass_hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_agent_space(space_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgba(dot)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgba(colors().text))
+                                        .child(task.task_title),
+                                )
+                                .when_some(step_badge, |row, badge| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.))
+                                            .text_color(rgba(colors().text_faint))
+                                            .child(badge),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .pl(px(12.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgba(if blocked {
+                                    super::agent::AGENT_WAIT
+                                } else {
+                                    colors().text_dim
+                                }))
+                                .child(detail),
+                        )
+                })
+                .collect();
+
+            Some(
                 div()
-                    .id(ElementId::NamedInteger(
-                        "sidebar-agent-task".into(),
-                        space_id,
-                    ))
-                    .role(Role::Button)
-                    .aria_label(task.task_title.clone())
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(border))
-                    .bg(rgba(bg))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(colors().glass_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.jump_to_agent_space(space_id, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().flex_none().size(px(6.)).rounded_full().bg(rgba(dot)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgba(colors().text))
-                                    .child(task.task_title),
-                            )
-                            .when_some(step_badge, |row, badge| {
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(10.))
-                                        .text_color(rgba(colors().text_faint))
-                                        .child(badge),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .pl(px(12.))
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(rgba(if blocked {
-                                super::agent::AGENT_WAIT
-                            } else {
-                                colors().text_dim
-                            }))
-                            .child(detail),
-                    )
-            })
-            .collect();
+                    .flex_shrink_0()
+                    .gap(px(4.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(rgba(colors().stroke))
+                    .child(header)
+                    .when(expanded, |section| {
+                        section.children(cards).when(
+                            !history.is_empty() && !self.is_private(),
+                            |section| {
+                                section
+                                    .child(self.render_task_history_drawer(&history, filtering, cx))
+                            },
+                        )
+                    })
+                    .into_any_element(),
+            )
+        };
 
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .gap(px(4.))
-                .pt(px(6.))
-                .border_t_1()
-                .border_color(rgba(colors().stroke))
-                .child(header)
-                .when(expanded, |section| {
-                    section.children(cards).when(
-                        !history.is_empty() && !self.is_private(),
-                        |section| {
-                            section.child(self.render_task_history_drawer(&history, filtering, cx))
-                        },
-                    )
-                })
-                .into_any_element(),
-        )
+        if !filtering {
+            return task_section;
+        }
+
+        let recent_section = self.render_recent_records(cx);
+        match (task_section, recent_section) {
+            (Some(tasks), Some(recent)) => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap(px(4.))
+                    .child(tasks)
+                    .child(recent)
+                    .into_any_element(),
+            ),
+            (Some(tasks), None) => Some(tasks),
+            (None, Some(recent)) => Some(recent),
+            (None, None) => None,
+        }
     }
 
     fn render_task_history_drawer(
@@ -1685,6 +1759,33 @@ impl BrowserWindow {
                     .is_some_and(|partner| tab_matches(partner, cx))
         };
         let can_clear = !self.clearable_today_tab_ids(cx).is_empty();
+        let has_matching_tabs = !filtering
+            || self.tabs()[..self.pinned_count()]
+                .iter()
+                .any(|tab| self.has_own_row(tab.id) && row_matches(tab, cx))
+            || today
+                .iter()
+                .any(|tab| self.has_own_row(tab.id) && row_matches(tab, cx));
+        let empty_filter_results = if filtering && !has_matching_tabs {
+            let has_matching_tasks = self
+                .active_agent_tasks()
+                .iter()
+                .any(|task| task_matches_query(task, &query))
+                || (!self.is_private()
+                    && crate::task_history::current()
+                        .recent(5)
+                        .iter()
+                        .any(|entry| task_history_matches_query(entry, &query)));
+            let has_matching_recent = !self.collect_recent_candidates(true, 1, cx).is_empty();
+            should_show_empty_filter_state(
+                filtering,
+                has_matching_tabs,
+                has_matching_tasks,
+                has_matching_recent,
+            )
+        } else {
+            false
+        };
 
         let tabs = div()
             .id("space-tabs")
@@ -1761,6 +1862,50 @@ impl BrowserWindow {
                     None
                 }
             }))
+            .when(empty_filter_results, |this| {
+                this.child(
+                    div()
+                        .id("sidebar-filter-empty")
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(20.))
+                        .text_xs()
+                        .text_color(rgba(colors().text_faint))
+                        .child(div().text_center().child(t(
+                            "没有匹配的标签页或历史记录",
+                            "No matching tabs or history",
+                        )))
+                        .child(
+                            div()
+                                .id("sidebar-filter-empty-clear")
+                                .role(Role::Button)
+                                .aria_label(t("清空筛选条件", "Clear filter"))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded_full()
+                                .bg(rgba(colors().glass))
+                                .border_1()
+                                .border_color(rgba(colors().stroke))
+                                .text_xs()
+                                .text_color(rgba(colors().text_dim))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .bg(rgba(colors().glass_hover))
+                                        .text_color(rgba(colors().text))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.clear_sidebar_filter_query(cx);
+                                }))
+                                .child(t("清空筛选条件", "Clear filter")),
+                        ),
+                )
+            })
             // Directly below open tabs: full-width rounded `+` pill button.
             .child(Self::tab_drop_zone(
                 div()
@@ -1846,5 +1991,146 @@ impl BrowserWindow {
                         .child(t("↓ 清除", "↓ Clear")),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::closed_tabs::{CloseId, ClosedEntry};
+    use std::collections::HashSet;
+
+    #[test]
+    fn recent_filter_merges_closed_archive_history_and_deduplicates_open_tabs() {
+        let closed = vec![
+            ClosedEntry {
+                close_id: CloseId(1),
+                url: "https://example.com/open".to_string(),
+                title: "Already Open".to_string(),
+            },
+            ClosedEntry {
+                close_id: CloseId(2),
+                url: "https://docs.rs/gpui".to_string(),
+                title: "GPUI Docs".to_string(),
+            },
+        ];
+        let archived = vec![
+            (
+                "https://docs.rs/gpui".to_string(),
+                "Duplicate GPUI".to_string(),
+            ),
+            (
+                "https://rust-lang.org/gpui-guide".to_string(),
+                "Rust Guide".to_string(),
+            ),
+        ];
+        let history = vec![
+            (
+                "https://github.com/zed-industries/zed".to_string(),
+                "Zed Repo gpui".to_string(),
+            ),
+            (
+                "https://news.ycombinator.com".to_string(),
+                "Hacker News".to_string(),
+            ),
+        ];
+        let mut open_tabs: HashSet<String> = ["https://example.com/open".to_string()].into();
+        let cleared = BoundedUrlSet::default();
+
+        let results = collect_recent_candidates_from_sources(
+            false,
+            &closed,
+            archived,
+            history,
+            &mut open_tabs,
+            &cleared,
+            Some("gpui"),
+            5,
+        );
+        assert_eq!(
+            results,
+            vec![
+                ("https://docs.rs/gpui".to_string(), "GPUI Docs".to_string()),
+                (
+                    "https://rust-lang.org/gpui-guide".to_string(),
+                    "Rust Guide".to_string()
+                ),
+                (
+                    "https://github.com/zed-industries/zed".to_string(),
+                    "Zed Repo gpui".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_filter_private_space_excludes_archive_and_history() {
+        let closed = vec![ClosedEntry {
+            close_id: CloseId(3),
+            url: "https://private.example/gpui".to_string(),
+            title: "Private Closed".to_string(),
+        }];
+        let archived = vec![(
+            "https://archive.example/gpui".to_string(),
+            "Archived".to_string(),
+        )];
+        let history = vec![(
+            "https://history.example/gpui".to_string(),
+            "History".to_string(),
+        )];
+        let mut open_tabs = HashSet::new();
+        let cleared = BoundedUrlSet::default();
+
+        let results = collect_recent_candidates_from_sources(
+            true,
+            &closed,
+            archived,
+            history,
+            &mut open_tabs,
+            &cleared,
+            Some("gpui"),
+            5,
+        );
+        assert_eq!(
+            results,
+            vec![(
+                "https://private.example/gpui".to_string(),
+                "Private Closed".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn empty_filter_state_only_shows_when_filtering_and_all_sources_empty() {
+        assert!(!should_show_empty_filter_state(false, false, false, false));
+        assert!(!should_show_empty_filter_state(true, true, false, false));
+        assert!(!should_show_empty_filter_state(true, false, true, false));
+        assert!(!should_show_empty_filter_state(true, false, false, true));
+        assert!(should_show_empty_filter_state(true, false, false, false));
+    }
+
+    #[test]
+    fn space_switch_resets_sidebar_filter_state() {
+        let mut input = Some("input-handle");
+        let mut query = "rust".to_string();
+        assert!(reset_sidebar_filter_state(&mut input, &mut query));
+        assert!(input.is_none());
+        assert!(query.is_empty());
+
+        let mut no_input: Option<()> = None;
+        let mut empty_query = String::new();
+        assert!(!reset_sidebar_filter_state(&mut no_input, &mut empty_query));
+    }
+
+    #[test]
+    fn sidebar_filter_clear_label_distinguishes_clear_and_close() {
+        assert_eq!(
+            sidebar_filter_clear_label(true),
+            t("清空筛选条件", "Clear filter")
+        );
+        assert_eq!(
+            sidebar_filter_clear_label(false),
+            t("关闭筛选", "Close filter")
+        );
     }
 }
