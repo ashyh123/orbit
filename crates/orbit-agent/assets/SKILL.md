@@ -67,6 +67,6 @@ Tell the user to open the Space, complete the step, click **Resume Agent** (**äº
 
 ## Reference
 
-More APIs: `orbit.help("topics")`, `orbit.help("more")`, or topics like `"network"`, `"upload"`, `"space"`, `"auth"`, `"collect"`, `"deliver"`, and `"webmcp"`. Reusable scripts live in `~/.sedna/skills/` (`sedna skill save|list|run|rm` or `orbit.skill(name, params)`). `sedna mcp` lists `script`, `hand_off`, and `wait_for_control` by default (`--full` for all tools, `--micro` for `script` alone). Run `sedna doctor` to check setup.
+More APIs: `orbit.help("topics")`, `orbit.help("more")`, or topics like `"network"`, `"upload"`, `"space"`, `"auth"`, `"collect"`, `"deliver"`, and `"webmcp"`. Reusable zero-plaintext recipes live in `~/.sedna/skills/` (`sedna skill save|list|run|rm`, `sedna skill init <name> --kind <login|poll|api>`, `sedna skill poll <name>`, or `orbit.skills.save(name, code, { kind })` / `orbit.skill(name, params)`). `sedna mcp` lists `script`, `hand_off`, and `wait_for_control` by default (`--full` for all tools, `--micro` for `script` alone). Run `sedna doctor` to check setup.
 
 [sedna-browser:skill] end of guide

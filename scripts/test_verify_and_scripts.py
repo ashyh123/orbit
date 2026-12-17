@@ -196,12 +196,13 @@ class SymbolizeCrashScriptTests(unittest.TestCase):
 
 
 class VerifyHarnessTests(unittest.TestCase):
-    def test_all_19_checks_registered_and_budget_realistic(self) -> None:
-        self.assertEqual(len(verify.CHECKS), 19)
+    def test_all_20_checks_registered_and_budget_realistic(self) -> None:
+        self.assertEqual(len(verify.CHECKS), 20)
         check_names = [name for name, _ in verify.CHECKS]
         self.assertIn("tab-freeze-usability", check_names)
         self.assertIn("agent-page-structure", check_names)
         self.assertIn("pa-scaffolding", check_names)
+        self.assertIn("local-recipes", check_names)
         self.assertEqual(len(verify.LEAK_CHECKS), 1)
         self.assertEqual(len(verify.SLEEP_CHECKS), 2)
         sleep_names = [name for name, _ in verify.SLEEP_CHECKS]

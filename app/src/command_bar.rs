@@ -776,16 +776,30 @@ impl CommandBar {
                     None,
                     String::new(),
                 ),
-                Suggestion::Skill(skill) => (
-                    icon("code", rgba(colors().text_dim)).into_any_element(),
-                    skill.name.clone(),
-                    if skill.description.is_empty() {
+                Suggestion::Skill(skill) => {
+                    let kind_prefix = match skill.kind {
+                        orbit_agent::skills_store::SkillKind::General => None,
+                        orbit_agent::skills_store::SkillKind::Login => Some("Login"),
+                        orbit_agent::skills_store::SkillKind::Poll => Some("Poll"),
+                        orbit_agent::skills_store::SkillKind::Api => Some("API"),
+                    };
+                    let detail = if skill.description.is_empty() {
                         (!skill.domains.is_empty()).then(|| skill.domains.join(", "))
                     } else {
                         Some(skill.description.clone())
-                    },
-                    crate::i18n::t("技能", "Skill").to_string(),
-                ),
+                    };
+                    let subtitle = match (kind_prefix, detail) {
+                        (Some(kind), Some(text)) => Some(format!("[{kind}] {text}")),
+                        (Some(kind), None) => Some(format!("[{kind}]")),
+                        (None, other) => other,
+                    };
+                    (
+                        icon("code", rgba(colors().text_dim)).into_any_element(),
+                        skill.name.clone(),
+                        subtitle,
+                        crate::i18n::t("技能", "Skill").to_string(),
+                    )
+                }
                 Suggestion::Tab(tab) => (
                     match &tab.favicon {
                         Some(favicon) => img(ImageSource::Render(favicon.clone()))
@@ -1350,14 +1364,19 @@ fn match_skills(
         return matched;
     }
 
-    let skill_prefix = trimmed == "skill" || trimmed.starts_with("skill ");
-    let needle = if let Some(rest) = trimmed.strip_prefix("skill ") {
-        rest.trim()
-    } else if trimmed == "skill" {
-        ""
-    } else {
-        trimmed.as_str()
-    };
+    let (prefix_matched, needle) = ["skill", "recipe"]
+        .into_iter()
+        .find_map(|prefix| {
+            if trimmed == prefix {
+                Some((true, ""))
+            } else {
+                trimmed
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .map(|rest| (true, rest.trim()))
+            }
+        })
+        .unwrap_or((false, trimmed.as_str()));
 
     let mut scored: Vec<(i32, &orbit_agent::skills_store::SkillEntry)> = skills
         .iter()
@@ -1375,7 +1394,7 @@ fn match_skills(
             };
 
             let mut score = if needle.is_empty() {
-                if skill_prefix {
+                if prefix_matched {
                     10
                 } else {
                     0
@@ -1464,25 +1483,28 @@ mod tests {
 
     #[test]
     fn skill_matching_and_domain_boost() {
-        use orbit_agent::skills_store::SkillEntry;
+        use orbit_agent::skills_store::{SkillEntry, SkillKind};
 
         let skills = vec![
             SkillEntry {
                 name: "deploy".to_string(),
                 description: "Deploy preview".to_string(),
                 domains: vec!["vercel.com".to_string()],
+                kind: SkillKind::General,
                 created_at: 1,
             },
             SkillEntry {
                 name: "deploy-prod".to_string(),
                 description: "Deploy to production".to_string(),
                 domains: vec!["github.com".to_string()],
+                kind: SkillKind::General,
                 created_at: 2,
             },
             SkillEntry {
                 name: "triage".to_string(),
                 description: "Triage issues".to_string(),
                 domains: vec!["github.com".to_string()],
+                kind: SkillKind::General,
                 created_at: 3,
             },
         ];
@@ -1502,6 +1524,52 @@ mod tests {
         let direct = match_skills("deploy", "github.com", &skills);
         assert_eq!(direct.len(), 2);
         assert_eq!(direct[0].name, "deploy-prod");
+    }
+
+    #[test]
+    fn recipe_prefix_matching_and_domain_boost() {
+        use orbit_agent::skills_store::{SkillEntry, SkillKind};
+
+        let skills = vec![
+            SkillEntry {
+                name: "deploy".to_string(),
+                description: "Deploy preview".to_string(),
+                domains: vec!["vercel.com".to_string()],
+                kind: SkillKind::General,
+                created_at: 1,
+            },
+            SkillEntry {
+                name: "deploy-prod".to_string(),
+                description: "Deploy to production".to_string(),
+                domains: vec!["github.com".to_string()],
+                kind: SkillKind::General,
+                created_at: 2,
+            },
+            SkillEntry {
+                name: "triage".to_string(),
+                description: "Triage issues".to_string(),
+                domains: vec!["github.com".to_string()],
+                kind: SkillKind::General,
+                created_at: 3,
+            },
+        ];
+
+        // Bare "recipe" surfaces all recipes and boosts current_host matches first.
+        let bare = match_skills("recipe", "github.com", &skills);
+        assert_eq!(bare.len(), 3);
+        assert_eq!(bare[0].name, "deploy-prod");
+        assert_eq!(bare[1].name, "triage");
+        assert_eq!(bare[2].name, "deploy");
+
+        // "recipe <query>" filters after prefix and boosts current_host matches.
+        let filtered = match_skills("recipe deploy", "github.com", &skills);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].name, "deploy-prod");
+        assert_eq!(filtered[1].name, "deploy");
+
+        // Words merely starting with "recipe" without a space do not trigger the prefix.
+        let non_prefix = match_skills("recipes", "github.com", &skills);
+        assert!(non_prefix.is_empty());
     }
 
     #[test]

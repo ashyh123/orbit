@@ -8,7 +8,7 @@ declare const orbit: { // continued
   downloads(opts?: string | { action?: string; id?: number | string; limit?: number; active_only?: boolean }): Promise<any>;
   task(opts?: string | Opts): Promise<any>;
   skill(name: string, params?: Opts): Promise<any>;
-  skills: { list(): any[]; save(name: string, code: string, opts?: Opts): any; remove(name: string): any };
+  skills: { list(): any[]; save(name: string, code: string, opts?: string | { description?: string; domains?: string[]; kind?: "general" | "login" | "poll" | "api" }): any; remove(name: string): any };
   cookiesDomains(opts?: string | { profile?: string; domain?: string; limit?: number }): Promise<any>;
   call(tool: string, args?: Opts): Promise<any>;
 };

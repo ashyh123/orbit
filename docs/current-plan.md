@@ -10,9 +10,9 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 | 里程碑 | 优先级 | 主题 | 核心目标与验收标准 |
 | --- | --- | --- | --- |
 | **M0** | P0 | **彻底收缩至 macOS-only（已完成）** | 下线 Windows / Linux CI 任务并清理非 macOS 跨平台代码路径；`just fmt-check && just clippy && just test` 与 macOS 打包全绿，仓库不再维护多端构建负担 |
-| **M1** | P0 | **基础 UI 视觉与布局重构** | 重构侧栏、顶栏、命令栏（`⌘L`/`⌘T`）与新标签页的视觉质感与信息密度；双布局均通过 `just ui-review --check`、`just smoke`，按键响应与焦点/中文输入零回退 |
-| **M2** | P0 | **Personal Agent 脚手架与安全身份网关（代码已落地，待全量真机验收）** | 围绕“有 Cookie/Profile 即可打通一切 + 明文密码不进大模型”，建设常驻已登录 Space、通用上下文采集、Profile 硬隔离的原子盲填凭证代理（对接 Keychain / 1Password / Passkey）与本地 API/Webhook 交付通道 |
-| **M3** | P2（按需收敛） | **轻量本地配方（登录/轮询/内部 API）** | 不建重型通用 Skills 平台（高层 Skills 归属外部 PA）；保留并小幅增强 `~/.sedna/skills`，仅服务零明文登录配方（调用盲填原语）、零 token 定时轮询与高探索成本内部 API 配方 |
+| **M1** | P0 | **基础 UI 视觉与布局重构（已完成）** | 重构侧栏、顶栏、命令栏（`⌘L`/`⌘T`）与新标签页的视觉质感与信息密度；双布局均通过 `just ui-review --check`、`just smoke`，按键响应与焦点/中文输入零回退 |
+| **M2** | P0 | **Personal Agent 脚手架与安全身份网关（已完成）** | 围绕“有 Cookie/Profile 即可打通一切 + 明文密码不进大模型”，建设常驻已登录 Space、通用上下文采集、Profile 硬隔离的原子盲填凭证代理（对接 Keychain / 1Password / Passkey）与本地 API/Webhook 交付通道 |
+| **M3** | P2 | **轻量本地配方（登录/轮询/内部 API，已完成）** | 不建重型通用 Skills 平台（高层 Skills 归属外部 PA）；增强 `~/.sedna/skills`，提供 `sedna skill init` / `save --kind` / `poll`（SHA-256 差异检测 + HMAC Webhook 唤醒）、零明文守卫 `check_no_plaintext_secrets` 与 `⌘L` `skill`/`recipe` 前缀检索 |
 
 ---
 
@@ -23,7 +23,7 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 - **文档对齐**：更新 `AGENTS.md`、`README.md` 与 [开发指南](development.md) 为 macOS-only。
 - **完成标准**：macOS 全工作区构建、单测、rustdoc 与打包门禁全绿；开发与 CI 不再为 Windows / Linux 产生维护或阻塞成本。
 
-## M1：浏览器基础视觉与布局重构（侧栏 / 顶栏 / 命令栏 / 新标签页）
+## M1：浏览器基础视觉与布局重构（侧栏 / 顶栏 / 命令栏 / 新标签页，已完成）
 
 - **聚焦范围**：围绕日常浏览主界面做重构，而非零散修补：
   1. **侧栏（Sidebar）**：Spaces 切换、固定标签与文件夹、Today 分区、筛选与后台状态的信息层级与视觉降噪。
@@ -33,7 +33,7 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 - **推进方式**：先做设计/原型对齐，再分模块增量落地，避免与主干热点文件产生大面积冲突。
 - **完成标准**：侧栏与顶栏双布局均通过 `just ui-review --check` 与 `just smoke`；⌘T、⌘L、焦点恢复、中文输入法（IME）、窄窗口及浅/深色主题无回归。
 
-## M2：Personal Agent 脚手架与安全身份网关（代码已落地，待全量真机验收）
+## M2：Personal Agent 脚手架与安全身份网关（已完成）
 
 不预先写死特定站点爬虫，也不重复造密码管理器，而是为任意外部 Personal Agent 提供**浏览器内核层的活会话底座与零明文身份执行网关**：
 
@@ -64,15 +64,15 @@ Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”
 
 - **M2 完成标准**：任意已登录站点均可通过统一接口完成发现、采集、状态回传与异常登录接管；盲填原语在 MCP/CLI/SDK 全链路不泄露明文；`ephemeral`/`isolated`/测试空间对主密码库严格零可见、零盲填、零落盘，均有单测与隔离真机验证（`pa-scaffolding`）覆盖。
 
-## M3：轻量本地配方（按需收敛，基于 `~/.sedna/skills`）
+## M3：轻量本地配方（基于 `~/.sedna/skills`，已完成）
 
-明确架构边界：**通用高层 Skills、记忆与任务编排归属外部 Personal Agent，Sedna 不重复建设重型通用 Skills 平台**（避免“双脑分裂”与脆弱 DOM 脚本维护负担）。保留并小幅增强现有轻量 [skills_store.rs](../crates/orbit-agent/src/skills_store.rs)（`sedna skill save/run` + `⌘L` 检索），仅聚焦三类高价值、确定性的窄场景：
+明确架构边界：**通用高层 Skills、记忆与任务编排归属外部 Personal Agent，Sedna 不重复建设重型通用 Skills 平台**（避免“双脑分裂”与脆弱 DOM 脚本维护负担）。已增强轻量 [skills_store.rs](../crates/orbit-agent/src/skills_store.rs)（`sedna skill init` / `save --kind <general|login|poll|api>` / `run` / `poll` + `⌘L` `skill`/`recipe` 前缀检索），聚焦三类高价值、确定性的窄场景：
 
-1. **零明文登录配方（Login Recipes）**：针对多步奇葩登录页（先填邮箱点 Next、再填密码、再填 2FA），配方中只存步骤与 `p.auth.fill(id, ...)` 盲填占位符——脚本文件零敏感信息，可安全供 Agent 读写，并天然受 M2 的 Profile × Vault 硬隔离矩阵约束。
-2. **零 LLM 成本后台定时轮询**：用浏览器真实登录态发轻量 `fetch`（毫秒级、0 token），仅在检测到实际变化时通过 Webhook 唤醒外部 PA。
-3. **高探索成本的稳定内部 API 配方 & `⌘L` 快捷动作**：将一次网络抓包换来的稳定内部 API 调用或常用页面导出动作沉淀为极简本地脚本。
+1. **零明文登录配方（Login Recipes）**：针对多步奇葩登录页，配方中只存步骤与 `p.auth.*` 盲填占位符，并通过 `check_no_plaintext_secrets` 拒绝落盘明文密码或 `otpauth://` TOTP 密钥（`0600` 权限落盘），天然受 M2 的 Profile × Vault 硬隔离矩阵约束。
+2. **零 LLM 成本后台定时轮询**：通过 `sedna skill poll` 在持久 QuickJS 会话中发轻量 `fetch`（毫秒级、0 token），基于规范化结果的 SHA-256 差异检测（`--state-file`），仅在实际变化时通过 HMAC-SHA256 Webhook 唤醒外部 PA。
+3. **高探索成本的稳定内部 API 配方 & `⌘L` 快捷动作**：将稳定内部 API 调用或常用动作沉淀为极简本地配方，在 `⌘L` 命令栏中输入 `skill` / `recipe` 前缀或按当前站点域名优先匹配触发。
 
-- **完成标准**：支持在本地配方中安全调用 `p.auth.*` 盲填占位符且不落盘任何密钥；`sedna skill` 与 `⌘L` 保持轻量可用，覆盖单测与真机验证。
+- **完成标准（已达成）**：支持 `sedna skill init` / `save --kind` / `poll` 全链路与 `p.auth.*` 盲填占位符；`check_no_plaintext_secrets` 拦截明文密钥；`⌘L` `skill`/`recipe` 前缀检索可用；已覆盖单测与隔离真机验证（`local-recipes`）。
 
 ---
 

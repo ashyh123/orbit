@@ -71,6 +71,11 @@ and can be toggled off in Settings).
     CLI for zero-plaintext credential handle listing and atomic CDP blind-fill;
   - `sedna watch <url> [--selector <css> | --text <t> | --network <pat>] [--interval-ms N] [--once] [--webhook <url>] [--webhook-secret <s>] [--json]`:
     polls a URL for a matching condition and optionally emits a signed webhook;
+  - `sedna skill <init|save|list|run|poll|rm>` (local recipes in `~/.sedna/skills/` or `SEDNA_SKILLS_DIR`, `0700` dir / `0600` files):
+    - `sedna skill init <name> --kind <general|login|poll|api> [--domain <d>] [--url <u>] [--credential <id>] [--json]`: scaffolds a zero-plaintext recipe from a starter template;
+    - `sedna skill save <name> [-e <code> | <file>] [--kind <general|login|poll|api>] [--domains <d1,d2>] [--json]`: saves a QuickJS recipe and enforces the zero-plaintext secret guard (`check_no_plaintext_secrets`, rejecting inline password/TOTP literals so logins use `p.auth.*` handles);
+    - `sedna skill poll <name> [--interval-ms N] [--once] [--emit-initial] [--params <json>] [--state-file <path>] [--webhook <url>] [--webhook-secret <s>] [--json]`: runs a recipe in a persistent QuickJS session, computes SHA-256 diffs across runs (`--state-file`), and delivers an HMAC-SHA256-signed webhook on change;
+    - `⌘L` command bar discovery: typing `skill` or `recipe` (or matching the active host) surfaces saved local recipes for one-key execution;
   - `sedna doctor [--json]` and `sedna status [--json]`: checks CLI/PATH,
     `cli.sock` `status` RPC, `agent.sock` `0600` permissions, active script
     sessions, and MCP client configs;

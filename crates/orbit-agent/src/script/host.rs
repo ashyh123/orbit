@@ -226,7 +226,12 @@ fn handle_skill_inner(op: &str, args_json: &str) -> Result<Value, String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let entry = skills_store::save_skill(name, code, description, &domains)?;
+            let kind = match args.get("kind").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => skills_store::SkillKind::parse(raw)?,
+                _ => skills_store::SkillKind::General,
+            };
+            let entry =
+                skills_store::save_skill_with_kind(name, code, description, &domains, kind)?;
             Ok(entry.to_json())
         }
         "list" => {
@@ -544,12 +549,14 @@ mod tests {
                 "name": "host-test",
                 "code": "return params.x + 1;",
                 "description": "Adds one",
-                "domains": ["example.com"]
+                "domains": ["example.com"],
+                "kind": "api"
             })
             .to_string(),
         ));
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["value"]["name"], json!("host-test"));
+        assert_eq!(res["value"]["kind"], json!("api"));
 
         let res = parse_res(&handle_skill(
             "load",
