@@ -19,11 +19,16 @@ pub(super) struct MenuAndEditState {
 
 const TAB_MENU_MARGIN: f32 = 16.;
 const TAB_MENU_MIN_HEIGHT: f32 = 120.;
+#[cfg(test)]
 const TAB_MENU_ITEM_HEIGHT: f32 = 30.;
+#[cfg(test)]
 const TAB_MENU_SEPARATOR_HEIGHT: f32 = 9.;
+#[cfg(test)]
 const TAB_MENU_MOVE_HEADER_HEIGHT: f32 = 24.;
+#[cfg(test)]
 const TAB_MENU_CHROME_HEIGHT: f32 = 10.;
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TabMenuLayout {
     max_height: f32,
@@ -38,6 +43,7 @@ fn tab_menu_max_height(viewport_height: f32) -> f32 {
     (viewport_height - TAB_MENU_MARGIN).max(TAB_MENU_MIN_HEIGHT)
 }
 
+#[cfg(test)]
 fn compute_tab_menu_layout(
     viewport_height: f32,
     top_action_count: usize,

@@ -72,6 +72,7 @@ pub(super) fn sidebar_titlebar_geometry(layout: SidebarLayout) -> (f32, f32, f32
 
 /// Window coordinates `(left_x, center_y)` of the sidebar toggle button inside
 /// the sidebar titlebar.
+#[cfg(test)]
 pub(super) fn sidebar_titlebar_toggle_pos(layout: SidebarLayout) -> (f32, f32) {
     let (pad_top, height, pad_left) = sidebar_titlebar_geometry(layout);
     (SIDEBAR_PAD_X + pad_left, pad_top + (height - pad_top) / 2.)
@@ -79,6 +80,7 @@ pub(super) fn sidebar_titlebar_toggle_pos(layout: SidebarLayout) -> (f32, f32) {
 
 /// Window coordinates `(left_x, center_y)` of the collapsed sidebar toggle
 /// button inside the top toolbar.
+#[cfg(test)]
 pub(super) fn collapsed_toolbar_toggle_pos(inset_island: bool, fullscreen: bool) -> (f32, f32) {
     let island_offset = if inset_island {
         MAIN_ISLAND_INSET + 1.
