@@ -113,7 +113,7 @@
 | [BUG-103](#bug-103) | 已修复 | [P1] Pilot 等待超时后错用迟到的回复，已执行的操作报失败，窗口列表返回快照 | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
 | [BUG-104](#bug-104) | 已修复 | [P2] Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
 | [BUG-105](#bug-105) | 已修复 | [P2] Pilot 把整数坐标与等值的小数坐标判为不同，窗口尺寸断言误报 | `crates/gpui-pilot/src/protocol.rs` | 2026-12-17 |
-| [BUG-106](#bug-106) | 待修复 | [P2] 首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs`、`app/src/browser/page_ui.rs` | 2026-12-17 |
+| [BUG-106](#bug-106) | 已修复 | [P2] 首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
 
 ---
 
@@ -1285,9 +1285,7 @@
 <a id="bug-106"></a>
 ## BUG-106　首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处
 
-- **状态** `待修复` · P2 · 2026-12-17 · macOS 开发包后台 OSR 和原生 CEF 均复现
-- **复现** 用 `just ui-review --live` 在 Wikivoyage 大阪页按 ⌘F，输入 `Kansai International Airport`，等待 `find_finished=true`。计数为 0/3，页面停在页首，按一次 Enter 才到 1/3 并显示首处活动高亮。换 `Osaka Castle` 是 0/9，在 MDN 的 `Promise.all()` 页查找 `iterable` 是 0/14。匹配数量会随网站变化。
-- **定位** `crates/gpui-cef/src/platform/cef/page.rs:237–248` 和 `mod.rs:1504–1505` 对新词以 `find_next=false` 发起查找。实测首轮完成有匹配但活动序号为零。`page.rs:1290–1297` 仅在活动序号为正时处理滚动。`app/src/browser/page_ui.rs:419–428,624–633` 直接渲染该序号。与 BUG-104 的区别是还没有活动项，后续步进已能滚动。原生 CEF 后台窗口也显示 0/3，截图只能确认查找栏，普通前台窗口尚未复核。
-- **建议与回归** 核对 CEF 首次选择行为，在查找结果到达时让第一项可见。覆盖首次输入、换词、零匹配、下一处和上一处，确认不跳过第一项。前后台各做对照，截图验证活动高亮。
-- **临时规避** 显示 0/N 时按一次 Enter。自动评审同时检查活动序号、查询完成和可见高亮。
-- **本地证据** `20261217-144137-774873` 第 9–12、19–23 步（`011.png`、`012.png`、`021.png`）、`20261217-144358-907051` 第 23–26 步（`025.png`）和原生 CEF `20261217-144934-749771` 第 6–10 步（`008.png`、`010.png`）。
+- **状态** `已修复` · P2 · 2026-12-17 · `crates/gpui-cef/src/platform/cef/{mod,page}.rs`
+- **根因** `5b6e330` 将 `Webview::find` 的第 4 个参数 `find_next` 在新词首次查找时设为 `0`（`false`）。在 CEF 158（Chromium 8127）中该参数对应 `FindTabHelper::StartFinding(..., find_match = findNext)`，传 `0` 仅统计匹配总数而不激活任何命中项，导致首次查找返回 `0/N` 且跳过 `on_find_result` 的屏外居中滚动。
+- **修复** `Webview::find` 始终向 `host.find` 传入 `1`（`find_match = true`），同时继续通过 `PageState::begin_find` 重置 `last_find_scrolled` 以便每次新词查找与步进都能触发首处激活与屏外滚动。
+- **验证** `cargo test -p gpui-cef`（205 unit + 1 doc-test 全过）、`just ui-review --check`（49/49 assertions）以及真实 OSR 实例 5 场景实机验证通过：首搜 `"Kansai International Airport"` 直接 `3/1` 并滚动到 `scrollY=3028.0`；`Enter` 步进 `3/2`（`scrollY=8046.0`）；`Shift+Enter` 回退 `3/1`（`scrollY=3028.0`）；换词 `"Osaka Castle"` 直接 `2/1`（`scrollY=4337.0`）；无匹配词返回 `0/0`。

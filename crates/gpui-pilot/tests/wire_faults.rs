@@ -22,20 +22,24 @@ struct Host {
     listener: UnixListener,
 }
 
+fn fresh_dir() -> PathBuf {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("pilot-{}-{nonce}-{seq}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    dir
+}
+
 impl Host {
-    fn new() -> Self {
-        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = fs::canonicalize("/tmp")
-            .unwrap()
-            .join(format!("pilot-{}-{nonce}-{seq}", std::process::id()));
+    fn new_in(dir: PathBuf) -> Self {
         let path = dir.join("ui.sock");
         assert!(path.as_os_str().len() <= 103);
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         Self {
@@ -43,6 +47,10 @@ impl Host {
             path,
             listener,
         }
+    }
+
+    fn new() -> Self {
+        Self::new_in(fresh_dir())
     }
 
     fn accept(&self) -> Peer {
@@ -484,6 +492,251 @@ fn watch_skips_token_noise_and_rejects_stale_cursors() {
     assert_eq!(bad["code"], "stale_ref");
     let idle = session.request(json!({"op":"snapshot","since":next["revision"],"timeout":0.2}));
     assert_eq!(idle["changed"], false);
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn multi_chunk_json_reply_reassembles_cleanly() {
+    let host = Host::new();
+    let mut client = SocketClient::connect(&host.path, "test_ui").unwrap();
+    let server = thread::spawn(move || {
+        let mut peer = host.handshake();
+        let req = peer.next("list_windows");
+        let payload = format!(
+            "{}\n",
+            json!({"id": req["id"], "result": {"windows": [{"window": 2, "kind": "settings"}]}})
+        );
+        let bytes = payload.as_bytes();
+        let split1 = bytes.len() / 3;
+        let split2 = (bytes.len() * 2) / 3;
+        for chunk in [&bytes[..split1], &bytes[split1..split2], &bytes[split2..]] {
+            peer.0.get_mut().write_all(chunk).unwrap();
+            peer.0.get_mut().flush().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        peer.list();
+        peer.closed();
+    });
+
+    client.hello().unwrap();
+    let first = client.call_ui(json!({"op":"list_windows"})).unwrap();
+    assert_eq!(first["windows"][0]["window"], 2);
+    let second = client.call_ui(json!({"op":"list_windows"})).unwrap();
+    assert_eq!(second["windows"][0]["window"], 2);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn trailing_bytes_after_newline_are_rejected_and_poison_connection() {
+    let host = Host::new();
+    let mut client = SocketClient::connect(&host.path, "test_ui").unwrap();
+    let server = thread::spawn(move || {
+        let mut peer = host.handshake();
+        let req = peer.next("list_windows");
+        let payload = format!(
+            "{}\ntrailing",
+            json!({"id": req["id"], "result": {"windows": []}})
+        );
+        peer.0.get_mut().write_all(payload.as_bytes()).unwrap();
+        peer.0.get_mut().flush().unwrap();
+        peer.closed();
+    });
+
+    client.hello().unwrap();
+    let err = client.call_ui(json!({"op":"list_windows"})).unwrap_err();
+    assert_eq!(err.code, "disconnected");
+    assert!(err.message.contains("Unexpected data after reply"));
+    let poisoned = client.call_ui(json!({"op":"list_windows"})).unwrap_err();
+    assert_eq!(poisoned.code, "disconnected");
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn lazy_session_recovers_after_temporary_enoent_when_server_starts() {
+    let dir = fresh_dir();
+    let path = dir.join("ui.sock");
+    let out = dir.join("out");
+    let mut session = LazySession::new(path, "test_ui", out);
+
+    let failed = session.request(json!({"op":"windows"}));
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["code"], "disconnected");
+
+    let host = Host::new_in(dir);
+    let server = thread::spawn(move || {
+        let mut peer = host.handshake();
+        peer.list();
+        peer.closed();
+    });
+
+    let ok = session.request(json!({"op":"windows"}));
+    assert_eq!(ok["ok"], true);
+    assert_eq!(ok["windows"][0]["window"], 2);
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn batch_stops_on_mid_batch_disconnected_and_stale_ref_and_allows_wait_for_final_assertion() {
+    let snap = r#"{"op":"snapshot"}"#;
+    let press = r#"{"op":"press","key":"enter"}"#;
+
+    // Succeeds when wait_for is the final assertion.
+    let wait_ok = batch(
+        &[
+            snap,
+            press,
+            r#"{"op":"wait_for","target":{"role":"Window"},"state":"visible"}"#,
+        ],
+        true,
+        1,
+    );
+    assert_eq!(wait_ok[2]["ok"], true);
+
+    // Stops mid-batch on stale_ref without running subsequent press.
+    let stale_replies = batch(
+        &[snap, r#"{"op":"click","target":"u_stale"}"#, press],
+        false,
+        0,
+    );
+    assert_eq!(stale_replies.len(), 3);
+    assert_eq!(stale_replies[1]["ok"], false);
+    assert_eq!(stale_replies[1]["code"], "stale_ref");
+
+    // Stops mid-batch on disconnected without running subsequent press.
+    let host = Host::new();
+    let out = host.dir.join("out");
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_gpui-pilot"))
+            .env("HOME", &host.dir)
+            .arg("--socket")
+            .arg(&host.path)
+            .args(["--method", "test_ui", "--batch"])
+            .arg("--out")
+            .arg(&out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = process.0.stdin.take().unwrap();
+    writeln!(stdin, "{snap}\n{press}\n{press}").unwrap();
+    drop(stdin);
+
+    let mut peer = host.handshake();
+    loop {
+        let mut line = String::new();
+        if peer.0.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let req: Value = serde_json::from_str(&line).unwrap();
+        match req["params"]["op"].as_str().unwrap() {
+            "observe" => peer.reply(&req, frame()),
+            "press" => {
+                // Drop the connection mid-batch to trigger disconnected.
+                drop(peer);
+                break;
+            }
+            other => panic!("unexpected op {other}"),
+        }
+    }
+
+    let replies: Vec<Value> = BufReader::new(process.0.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert!(!process.0.wait().unwrap().success());
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0]["ok"], true);
+    assert_eq!(replies[1]["ok"], false);
+    assert_eq!(replies[1]["code"], "disconnected");
+    assert!(replies[2].get("report").is_some());
+}
+
+#[test]
+fn snapshot_since_preserves_baseline_on_ready_false_timeout_and_select_window_invalidates_it() {
+    use std::sync::{atomic::AtomicU8, Arc};
+
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let phase = Arc::new(AtomicU8::new(0));
+    let server_phase = Arc::clone(&phase);
+
+    let server = thread::spawn(move || {
+        let mut peer = host.handshake();
+        let mut tick = 0_u64;
+        loop {
+            let mut line = String::new();
+            if peer.0.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["params"]["op"].as_str().unwrap() {
+                "list_windows" => {
+                    peer.reply(&req, json!({"windows":[{"window":2,"kind":"settings"}]}));
+                }
+                "observe" => {
+                    tick += 1;
+                    match server_phase.load(Ordering::Acquire) {
+                        0 => {
+                            let mut view = frame();
+                            view["frame"] = json!(tick);
+                            peer.reply(&req, view);
+                        }
+                        1 => {
+                            let mut view = frame();
+                            view["frame"] = json!(tick);
+                            server_phase.store(2, Ordering::Release);
+                            peer.reply(&req, view);
+                        }
+                        2 => {
+                            peer.reply(&req, json!({"ready": false}));
+                        }
+                        3 => {
+                            let mut view = frame();
+                            view["frame"] = json!(tick);
+                            view["state"]["loaded"] = json!(true);
+                            peer.reply(&req, view);
+                        }
+                        _ => {
+                            let mut view = frame();
+                            view["frame"] = json!(tick);
+                            peer.reply(&req, view);
+                        }
+                    }
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+    });
+
+    let initial = session.request(json!({"op":"snapshot"}));
+    assert_eq!(initial["ok"], true);
+    let since = initial["revision"].clone();
+
+    phase.store(1, Ordering::Release);
+    let timed_out = session.request(json!({"op":"snapshot","since":since,"timeout":0.15}));
+    assert_eq!(timed_out["ok"], false);
+    assert_eq!(timed_out["code"], "failed");
+
+    phase.store(3, Ordering::Release);
+    let recovered = session.request(json!({"op":"snapshot","since":since,"timeout":0.5}));
+    assert_eq!(recovered["ok"], true);
+    assert_eq!(recovered["changed"], true);
+    assert_eq!(recovered["diff"]["state"]["loaded"], json!([null, true]));
+
+    phase.store(4, Ordering::Release);
+    let selected_since = recovered["revision"].clone();
+    let selected = session.request(json!({"op":"select_window","window":2}));
+    assert_eq!(selected["ok"], true);
+
+    let invalidated = session.request(json!({"op":"snapshot","since":selected_since}));
+    assert_eq!(invalidated["ok"], false);
+    assert_eq!(invalidated["code"], "stale_ref");
+
     drop(session);
     server.join().unwrap();
 }

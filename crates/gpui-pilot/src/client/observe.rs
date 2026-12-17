@@ -66,7 +66,16 @@ impl Session {
                 PilotError::stale_ref("Take a fresh snapshot before waiting for changes")
             })?;
         loop {
-            let mut public = self.observe_until(false, None, deadline)?;
+            let mut public = match self.observe_until(false, None, deadline) {
+                Ok(public) => public,
+                Err(err) => {
+                    if !self.transport_broken() {
+                        self.frame = Some(baseline);
+                        self.revision = since;
+                    }
+                    return Err(err);
+                }
+            };
             let delta = diff(&baseline, self.frame.as_ref().unwrap());
             let changed = ["added", "removed", "changed"]
                 .iter()

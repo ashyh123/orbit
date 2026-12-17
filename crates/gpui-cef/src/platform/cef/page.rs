@@ -231,9 +231,13 @@ impl PageState {
         self.last_find_scrolled.set(None);
     }
 
-    /// Records the start of a find operation and returns whether `text`
-    /// matches the previous find query (`find_next`). Resets the scroll
-    /// deduplication key so each explicit find or step can scroll.
+    /// Records the start of a find operation, resets the scroll deduplication
+    /// key so each explicit find or step can scroll, and returns whether
+    /// `text` matches the previous find query.
+    ///
+    /// Note: `Webview::find` always passes `find_next = 1` (`find_match = true`
+    /// in Chromium `FindTabHelper::StartFinding`) so initial queries activate
+    /// match #1 and scroll it into view rather than stopping at `0/N`.
     pub(crate) fn begin_find(&self, text: &str) -> bool {
         self.last_find_scrolled.set(None);
         let mut last = self.last_find_query.borrow_mut();

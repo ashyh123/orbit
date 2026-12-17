@@ -150,20 +150,29 @@ fn exchange(
         }
     }
 
+    read_reply(stream, deadline, MAX_REPLY_BYTES, |s, timeout| {
+        s.set_read_timeout(Some(timeout)).map_err(io_error)
+    })
+}
+
+fn read_reply<R: Read>(
+    mut reader: R,
+    deadline: Instant,
+    max_bytes: usize,
+    mut before_read: impl FnMut(&mut R, Duration) -> Result<(), PilotError>,
+) -> Result<Vec<u8>, PilotError> {
     let mut bytes = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
-        stream
-            .set_read_timeout(Some(remaining(deadline)?))
-            .map_err(io_error)?;
-        let n = match stream.read(&mut buf) {
+        before_read(&mut reader, remaining(deadline)?)?;
+        let n = match reader.read(&mut buf) {
             Ok(0) => return Err(PilotError::disconnected("peer closed connection")),
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(io_error(err)),
         };
         remaining(deadline)?;
-        if bytes.len() + n > MAX_REPLY_BYTES {
+        if bytes.len() + n > max_bytes {
             return Err(PilotError::disconnected("Oversized socket reply"));
         }
         bytes.extend_from_slice(&buf[..n]);
@@ -385,5 +394,29 @@ mod tests {
             malformed[key] = value;
             assert!(validate_ui(&observe, &malformed).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn oversized_reply_is_rejected_at_max_reply_bytes_without_large_allocation() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ok_line = br#"{"id":1,"result":{}}"#.to_vec();
+        let mut at_limit = ok_line.clone();
+        at_limit.push(b'\n');
+        let limit = at_limit.len();
+
+        let bytes = read_reply(io::Cursor::new(&at_limit), deadline, limit, |_, _| Ok(())).unwrap();
+        assert_eq!(bytes, at_limit);
+
+        let over_limit = format!("{{\"id\":1,\"result\":\"{}\"}}\n", "x".repeat(limit));
+        let err = read_reply(
+            io::Cursor::new(over_limit.as_bytes()),
+            deadline,
+            limit,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(is_transport_error(&err));
+        assert!(err.message.contains("Oversized socket reply"));
+        const { assert!(MAX_REPLY_BYTES >= 48 * 1024 * 1024) };
     }
 }

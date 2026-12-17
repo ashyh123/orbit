@@ -186,6 +186,13 @@ class ReviewTests(unittest.TestCase):
                      {"target": {"hit": False}, "state": "hit"}):
             result = self.ui.request({"op": "wait_for", "target": {"role": "Tab"}, **args})
             self.assertEqual(result["code"], "bad_request")
+        for target, state in (
+            ({"within": "u1.0", "name": "Close"}, "visible"),
+            ({"typo": 1}, "visible"),
+            ({"id": "x"}, 123),
+        ):
+            result = self.ui.request({"op": "wait_for", "target": target, "state": state})
+            self.assertEqual(result["code"], "bad_request", (target, state, result))
 
     def test_wait_for_polls_dynamic_nodes_and_all_states(self):
         class DynamicClient(FakeClient):
@@ -353,6 +360,41 @@ class ReviewTests(unittest.TestCase):
         res = ui.request({"op": "snapshot"})
         self.assertFalse(res["ok"])
         self.assertEqual(res.get("code"), "disconnected")
+        self.assertIsInstance(res.get("error"), str)
+        self.assertTrue(res["error"].strip())
+
+        # Also verify abrupt socket reset without a JSON-RPC reply.
+        directory = tempfile.TemporaryDirectory(dir=Path("/tmp").resolve())
+        self.addCleanup(directory.cleanup)
+        sock = Path(directory.name) / "reset.sock"
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(sock))
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def reset_serve():
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as reader:
+                conn.settimeout(10)
+                for line in reader:
+                    req = json.loads(line)
+                    if req["method"] == "hello":
+                        reply = {"id": req["id"], "result": {"protocol": 1}}
+                        conn.sendall((json.dumps(reply) + "\n").encode())
+                    else:
+                        conn.shutdown(socket.SHUT_RDWR)
+                        return
+
+        thread = threading.Thread(target=reset_serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        with Review(self.binary, sock, self.out) as reset_ui:
+            reset_res = reset_ui.request({"op": "snapshot"})
+        self.assertFalse(reset_res["ok"])
+        self.assertEqual(reset_res.get("code"), "disconnected")
+        self.assertIsInstance(reset_res.get("error"), str)
+        self.assertTrue(reset_res["error"].strip())
 
     def test_action_closing_pinned_window_unpins_and_falls_back(self):
         class ClosingWindowClient(FakeClient):

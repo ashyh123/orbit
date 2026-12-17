@@ -1501,8 +1501,8 @@ impl Webview {
             host.stop_finding(1);
             return;
         }
-        let find_next = self.page.begin_find(text);
-        host.find(Some(&text.into()), forward as _, 0, find_next as _);
+        let _ = self.page.begin_find(text);
+        host.find(Some(&text.into()), forward as _, 0, 1);
     }
 
     /// Ends a find, clearing the highlights.

@@ -199,12 +199,13 @@ fn validate_selector(target: &Value) -> Result<(), PilotError> {
     };
     for (key, value) in fields {
         let valid = match key.as_str() {
-            "within" => {
-                if !value.is_string() {
+            "within" => match value.as_str() {
+                Some(s) => !s.is_empty(),
+                None => {
                     validate_selector(value)?;
+                    true
                 }
-                true
-            }
+            },
             "role" | "id" | "contains" => value.as_str().is_some_and(|s| !s.is_empty()),
             "name" | "value" | "toggled" => value.is_string(),
             "bounds" => value
@@ -871,5 +872,20 @@ mod tests {
             assert!(!matches(frame, &count_one).unwrap());
             assert!(matches(frame, &count_zero).unwrap());
         }
+    }
+
+    #[test]
+    fn validate_selector_rejects_empty_within_string() {
+        let err = validate_condition(&json!({
+            "target": { "role": "Button", "within": "" }
+        }))
+        .unwrap_err();
+        assert_eq!(err.code, code::BAD_REQUEST);
+
+        let nested_err = validate_condition(&json!({
+            "target": { "role": "Button", "within": { "within": "" } }
+        }))
+        .unwrap_err();
+        assert_eq!(nested_err.code, code::BAD_REQUEST);
     }
 }

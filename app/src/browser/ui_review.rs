@@ -61,6 +61,23 @@ impl BrowserWindow {
         add_find_update(&mut state, update);
         state
     }
+
+    pub(crate) fn review_guard_context(state: &Value) -> Value {
+        let spaces_overview = state["spaces_overview"].as_bool().unwrap_or(false);
+        let active_tab_url = if spaces_overview {
+            None
+        } else {
+            state["active_tab_url"].as_str().and_then(pane_url)
+        };
+        json!({
+            "window_kind": state["window_kind"],
+            "active_space_id": state["active_space_id"],
+            "active_tab_id": state["active_tab_id"],
+            "active_tab_url": active_tab_url,
+            "spaces_overview": state["spaces_overview"],
+            "panes": state["panes"],
+        })
+    }
 }
 
 // CEF reports these at find time. Neither a count nor a rectangle guarantees
@@ -120,5 +137,66 @@ mod tests {
         assert!(state["find_count"].is_null());
         assert!(state["find_active"].is_null());
         assert!(state["find_finished"].is_null());
+    }
+
+    #[test]
+    fn guard_context_sanitizes_active_tab_url_and_tracks_window_scope() {
+        let normal = BrowserWindow::review_guard_context(&json!({
+            "window_kind": "browser",
+            "active_space_id": 7,
+            "active_tab_id": "t12",
+            "active_tab_url": "https://user:secret@example.org:8443/path?token=1#frag",
+            "spaces_overview": false,
+            "panes": ["t12"],
+        }));
+        assert_eq!(normal["window_kind"], "browser");
+        assert_eq!(normal["active_space_id"], 7);
+        assert_eq!(normal["active_tab_id"], "t12");
+        assert_eq!(normal["active_tab_url"], "https://example.org:8443/path");
+        assert_eq!(normal["spaces_overview"], false);
+        assert_eq!(normal["panes"], json!(["t12"]));
+
+        let private = BrowserWindow::review_guard_context(&json!({
+            "window_kind": "private",
+            "active_space_id": 7,
+            "active_tab_id": "t12",
+            "active_tab_url": "https://example.org:8443/path",
+            "spaces_overview": false,
+            "panes": ["t12"],
+        }));
+        assert_eq!(private["window_kind"], "private");
+        assert_ne!(private, normal);
+
+        let overview = BrowserWindow::review_guard_context(&json!({
+            "window_kind": "browser",
+            "active_space_id": 7,
+            "active_tab_id": "t12",
+            "active_tab_url": "https://example.org:8443/path",
+            "spaces_overview": true,
+            "panes": ["t12"],
+        }));
+        assert_eq!(overview["spaces_overview"], true);
+        assert!(overview["active_tab_url"].is_null());
+
+        let missing_tab = BrowserWindow::review_guard_context(&json!({
+            "window_kind": "browser",
+            "active_space_id": 7,
+            "active_tab_id": null,
+            "active_tab_url": null,
+            "spaces_overview": false,
+            "panes": [],
+        }));
+        assert!(missing_tab["active_tab_id"].is_null());
+        assert!(missing_tab["active_tab_url"].is_null());
+
+        let opaque_url = BrowserWindow::review_guard_context(&json!({
+            "window_kind": "browser",
+            "active_space_id": 7,
+            "active_tab_id": "t13",
+            "active_tab_url": "data:text/html,<script>secret</script>",
+            "spaces_overview": false,
+            "panes": ["t13"],
+        }));
+        assert!(opaque_url["active_tab_url"].is_null());
     }
 }

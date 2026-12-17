@@ -104,16 +104,21 @@ pub fn control(
     {
         value["disabled"] = json!(true);
     }
-    if root {
-        value["focus_key"] = json!(focus.map(|f| f.0.to_string()));
-    }
-    value["token"] = json!(token(&(&value, context)));
+    compute_guard_token(&mut value, root, focus, context);
     value["children"] = json!(n
         .children()
         .iter()
         .map(|c| c.0.to_string())
         .collect::<Vec<_>>());
     Some((value, position))
+}
+
+fn compute_guard_token(value: &mut Value, root: bool, focus: Option<NodeId>, context: &Value) {
+    if root {
+        value["focus_key"] = json!(focus.map(|f| f.0.to_string()));
+    }
+    let tok = token(&(&*value, context));
+    value["token"] = json!(tok);
 }
 
 fn mouse_move(w: &mut Window, cx: &mut App, position: Position, held: bool) {
@@ -451,4 +456,58 @@ where
         .map_err(|_| stale())
         .and_then(|r| r);
     respond(reply);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_token_tracks_focus_key_on_window_and_guard_context() {
+        let base = json!({
+            "key": "1",
+            "id": "window",
+            "role": "Window",
+            "bounds": [0.0, 0.0, 800.0, 600.0],
+            "focused": false,
+        });
+        let ctx_a = json!({ "tab_id": 1, "layer": "browser" });
+        let ctx_b = json!({ "tab_id": 2, "layer": "browser" });
+
+        let mut win_a = base.clone();
+        compute_guard_token(&mut win_a, true, Some(NodeId(10)), &ctx_a);
+        assert_eq!(win_a["focus_key"], json!("10"));
+
+        let mut win_a_repeat = base.clone();
+        compute_guard_token(&mut win_a_repeat, true, Some(NodeId(10)), &ctx_a);
+        assert_eq!(win_a["token"], win_a_repeat["token"]);
+
+        let mut win_focus_changed = base.clone();
+        compute_guard_token(&mut win_focus_changed, true, Some(NodeId(20)), &ctx_a);
+        assert_eq!(win_focus_changed["focus_key"], json!("20"));
+        assert_ne!(win_a["token"], win_focus_changed["token"]);
+
+        let mut win_unfocused = base.clone();
+        compute_guard_token(&mut win_unfocused, true, None, &ctx_a);
+        assert_eq!(win_unfocused["focus_key"], Value::Null);
+        assert_ne!(win_a["token"], win_unfocused["token"]);
+
+        let mut win_ctx_changed = base.clone();
+        compute_guard_token(&mut win_ctx_changed, true, Some(NodeId(10)), &ctx_b);
+        assert_ne!(win_a["token"], win_ctx_changed["token"]);
+
+        // Non-root controls omit focus_key and are unaffected by focus changes on other nodes,
+        // while still being invalidated by guard_context changes.
+        let mut child_a = base.clone();
+        compute_guard_token(&mut child_a, false, Some(NodeId(10)), &ctx_a);
+        assert!(child_a.get("focus_key").is_none());
+
+        let mut child_other_focus = base.clone();
+        compute_guard_token(&mut child_other_focus, false, Some(NodeId(20)), &ctx_a);
+        assert_eq!(child_a["token"], child_other_focus["token"]);
+
+        let mut child_ctx_changed = base;
+        compute_guard_token(&mut child_ctx_changed, false, Some(NodeId(10)), &ctx_b);
+        assert_ne!(child_a["token"], child_ctx_changed["token"]);
+    }
 }

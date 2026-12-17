@@ -169,12 +169,12 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "object" },
+                    "target": { "type": "object", "minProperties": 1 },
                     "state": {
                         "type": "string",
                         "enum": ["visible", "hidden", "focused", "enabled", "disabled", "hit"]
                     },
-                    "timeout": { "type": "number" }
+                    "timeout": { "type": "number", "exclusiveMinimum": 0, "maximum": 60 }
                 },
                 "required": ["target"],
                 "additionalProperties": false
@@ -380,6 +380,29 @@ mod tests {
             );
             assert_eq!(fields.get("since").is_some(), op == "snapshot");
         }
+    }
+
+    #[test]
+    fn ui_wait_for_schema_enforces_nonempty_target_and_bounded_timeout() {
+        let tools = tool_definitions();
+        let wait_for = tools
+            .iter()
+            .find(|t| t["name"] == "ui_wait_for")
+            .expect("ui_wait_for tool missing");
+        let props = &wait_for["inputSchema"]["properties"];
+        assert_eq!(
+            props["target"],
+            json!({ "type": "object", "minProperties": 1 })
+        );
+        assert_eq!(
+            props["timeout"],
+            json!({ "type": "number", "exclusiveMinimum": 0, "maximum": 60 })
+        );
+        assert_eq!(wait_for["inputSchema"]["required"], json!(["target"]));
+        assert_eq!(
+            wait_for["inputSchema"]["additionalProperties"],
+            json!(false)
+        );
     }
 
     #[test]
