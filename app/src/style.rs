@@ -45,16 +45,16 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    glass: 0x262626ff,
-    glass_hover: 0x303030ff,
-    glass_active: 0x3a3a3aff,
-    glass_over_page: 0x1f1f1ff5,
-    menu: 0x262626ff,
-    stroke: 0x383838ff,
-    highlight: 0xffffff0d,
+    glass: 0x282a2eff,
+    glass_hover: 0x32353bff,
+    glass_active: 0x3c4048ff,
+    glass_over_page: 0x1e2024f5,
+    menu: 0x24262bff,
+    stroke: 0x373a42ff,
+    highlight: 0xffffff10,
     shadow: 0x00000066,
-    raised_shadow: 0x00000024,
-    floating_shadow: 0x00000078,
+    raised_shadow: 0x00000028,
+    floating_shadow: 0x00000080,
     text: 0xe8eaedff,
     text_dim: 0x9aa0a6ff,
     text_faint: 0x8a9096ff,
@@ -256,9 +256,45 @@ pub fn island_surface_bg() -> u32 {
 
 pub fn pill_active_bg() -> u32 {
     if is_dark() {
-        0x2a2a2aff
+        0x2b2e35ff
     } else {
-        0xe5e7ebff
+        0xffffffff
+    }
+}
+
+/// Recessed surface for address pills and search inputs on top of the main island.
+pub fn field_bg() -> u32 {
+    if is_dark() {
+        0x25272cff
+    } else {
+        0xf3f4f6ff
+    }
+}
+
+/// Hover state for recessed address pills and search inputs.
+pub fn field_hover_bg() -> u32 {
+    if is_dark() {
+        0x2c2f36ff
+    } else {
+        0xebedf0ff
+    }
+}
+
+/// High-contrast row selection surface for Command Bar and popovers.
+pub fn row_selected_bg() -> u32 {
+    if is_dark() {
+        0x7b9cff26
+    } else {
+        0x2563eb18
+    }
+}
+
+/// Subtle accent pill wash for tags/badges.
+pub fn accent_tint() -> u32 {
+    if is_dark() {
+        0x7b9cff22
+    } else {
+        0x2563eb14
     }
 }
 
@@ -366,7 +402,12 @@ fn grain(size: gpui::Size<gpui::Pixels>, strength: f32) -> Div {
         }))
 }
 
-pub const SIDEBAR_WIDTH: f32 = 216.;
+pub const SIDEBAR_WIDTH: f32 = 224.;
+/// Unified row height and squircle corner radius for sidebar tab rows.
+pub const SIDEBAR_ROW_HEIGHT: f32 = 32.;
+pub const SIDEBAR_ROW_RADIUS: f32 = 10.;
+/// Shared corner radius for compact chrome controls (buttons, pills, inputs).
+pub const CONTROL_RADIUS: f32 = 10.;
 /// Where the traffic lights sit: the close button's top left corner.
 pub const TRAFFIC_LIGHTS_ORIGIN: (f32, f32) = (14., 15.);
 /// Height of the strip the traffic lights sit in.
@@ -746,5 +787,20 @@ mod tests {
         let red = |rgb: u32| ((rgb >> 16) & 0xff) as i32;
         assert!(blue(mid) > red(mid));
         assert!(blue(full) >= blue(mid));
+    }
+
+    #[test]
+    fn field_and_selection_tokens_stay_distinct_from_island_surface() {
+        use crate::settings::BackgroundMaterial;
+        for dark in [true, false] {
+            orbit_core::theme::set_dark(dark);
+            let island = island_surface_bg_for(dark, BackgroundMaterial::Solid, "graphite", 0);
+            assert_ne!(field_bg(), island);
+            assert_ne!(field_hover_bg(), field_bg());
+            assert_ne!(row_selected_bg(), 0);
+        }
+        assert_eq!(SIDEBAR_ROW_HEIGHT, 32.);
+        assert_eq!(SIDEBAR_ROW_RADIUS, 10.);
+        assert_eq!(CONTROL_RADIUS, 10.);
     }
 }

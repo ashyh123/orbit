@@ -726,9 +726,9 @@ impl BrowserWindow {
         };
 
         let row = if selected {
-            div().bg(rgba(pill_active_bg()))
+            glass(div()).bg(rgba(pill_active_bg()))
         } else {
-            div()
+            div().border_1().border_color(gpui::transparent_black())
         };
         let dragged = DraggedTab {
             id,
@@ -765,10 +765,10 @@ impl BrowserWindow {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(34.))
+            .h(px(SIDEBAR_ROW_HEIGHT))
             .pl(px(10.))
             .pr(px(4.))
-            .rounded_full()
+            .rounded(px(SIDEBAR_ROW_RADIUS))
             .text_sm()
             .text_color(label_color)
             .when(!selected, |this| {
@@ -929,7 +929,7 @@ impl BrowserWindow {
                         .justify_center()
                         .h(px(FAVORITE_HEIGHT))
                         .mb(px(4.))
-                        .rounded(px(10.))
+                        .rounded(px(CONTROL_RADIUS))
                         .border_1()
                         .border_color(rgba(colors().stroke))
                         .text_xs()
@@ -969,7 +969,7 @@ impl BrowserWindow {
             None => icon(tab.icon, rgba(colors().text_dim)).into_any_element(),
         };
         let tile = if selected {
-            glass(div())
+            glass(div()).bg(rgba(pill_active_bg()))
         } else {
             div()
                 .border_1()
@@ -1005,7 +1005,7 @@ impl BrowserWindow {
             .justify_center()
             .min_w_0()
             .h(px(FAVORITE_HEIGHT))
-            .rounded(px(10.))
+            .rounded(px(CONTROL_RADIUS))
             .cursor_pointer()
             .when(!selected, |tile| {
                 tile.hover(|style| style.bg(rgba(colors().glass_hover)))
@@ -1727,9 +1727,9 @@ impl BrowserWindow {
                         div()
                             .flex()
                             .items_center()
-                            .h(px(34.))
+                            .h(px(SIDEBAR_ROW_HEIGHT))
                             .px_2()
-                            .rounded_full()
+                            .rounded(px(SIDEBAR_ROW_RADIUS))
                             .border_1()
                             .border_color(rgba(colors().stroke))
                             .text_xs()
@@ -1770,16 +1770,17 @@ impl BrowserWindow {
                     .items_center()
                     .justify_center()
                     .w_full()
-                    .h(px(34.))
-                    .rounded_full()
+                    .h(px(SIDEBAR_ROW_HEIGHT))
+                    .rounded(px(SIDEBAR_ROW_RADIUS))
                     .border_1()
-                    .border_color(rgba(colors().stroke))
+                    .border_color(gpui::transparent_black())
                     .text_sm()
                     .text_color(rgba(colors().text_dim))
                     .cursor_pointer()
                     .hover(|style| {
                         style
                             .bg(rgba(colors().glass_hover))
+                            .border_color(rgba(colors().stroke))
                             .text_color(rgba(colors().text))
                     })
                     .active(|style| style.bg(rgba(colors().glass_active)))
@@ -1816,6 +1817,7 @@ impl BrowserWindow {
             .items_center()
             .gap_2()
             .h(px(22.))
+            .my_1()
             .px_2()
             .child(div().flex_1().h(px(1.)).bg(rgba(colors().stroke)))
             .when(can_clear, |row| {
@@ -1824,10 +1826,17 @@ impl BrowserWindow {
                         .id("clear-today")
                         .role(Role::Button)
                         .aria_label(t("清除今日标签页", "Clear Today's Tabs"))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(6.))
                         .text_xs()
                         .text_color(rgba(colors().text_faint))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(colors().text_dim)))
+                        .hover(|style| {
+                            style
+                                .bg(rgba(colors().glass_hover))
+                                .text_color(rgba(colors().text))
+                        })
                         .on_click(
                             cx.listener(|this, _, window, cx| this.clear_unpinned(window, cx)),
                         )

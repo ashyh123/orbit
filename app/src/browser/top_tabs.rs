@@ -16,8 +16,8 @@ use crate::{
     i18n::t,
     settings::TabBarLayout,
     style::{
-        canvas_bg, colors, icon, main_island_border, ring_active, window_drag_handle,
-        TRAFFIC_LIGHTS_WIDTH,
+        canvas_bg, colors, edge_highlight, icon, main_island_border, pill_active_bg, ring_active,
+        window_drag_handle, CONTROL_RADIUS, TRAFFIC_LIGHTS_WIDTH,
     },
 };
 
@@ -221,12 +221,17 @@ impl BrowserWindow {
             .flex()
             .items_center()
             .h(px(28.))
-            .rounded(px(9.))
+            .rounded(px(CONTROL_RADIUS))
             .cursor_pointer()
             .when(active, |el| {
-                el.bg(rgba(canvas_bg()))
+                el.bg(rgba(pill_active_bg()))
                     .border_1()
-                    .border_color(rgba(main_island_border()))
+                    .border_color(rgba(colors().stroke))
+                    .shadow(vec![
+                        edge_highlight(),
+                        gpui::BoxShadow::new(px(0.), px(1.), rgba(colors().raised_shadow).into())
+                            .blur_radius(px(4.)),
+                    ])
             })
             .when(!active, |el| {
                 el.hover(|style| style.bg(rgba(colors().glass_hover)))
@@ -257,13 +262,18 @@ impl BrowserWindow {
 
     fn render_top_pinned_tab(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         let renaming = self.is_renaming_tab(tab.id);
-        let (base, _, mark, _) = self.top_tab_shell(tab, "top-pin-tab", cx);
+        let (base, _, mark, active) = self.top_tab_shell(tab, "top-pin-tab", cx);
         let base = base.flex_shrink_0().w(px(top_pinned_tab_width(renaming)));
         if renaming {
             base.px(px(8.))
                 .gap(px(6.))
                 .overflow_hidden()
                 .text_xs()
+                .text_color(rgba(if active {
+                    colors().text
+                } else {
+                    colors().text_dim
+                }))
                 .child(mark)
                 .child(self.render_single_tab_label(tab, cx))
                 .into_any_element()
