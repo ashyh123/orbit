@@ -22,9 +22,9 @@ use cef::{rc::Rc as _, *};
 use super::shared::Shared;
 use crate::{
     ClientCertificate, ContextMenuBuilder, ContextTarget, CrashKind, DialogKind, Disposition,
-    DownloadAction, DownloadState, DownloadUpdate, FindResult, MediaKind, MenuEntry, NativeCommand,
-    PageAnswer, PageRequest, PageSecurity, RuntimeEvent, SiteCertificate, WebviewEvent,
-    MAX_MENU_COMMAND,
+    DownloadAction, DownloadState, DownloadUpdate, FindResult, FindUpdate, MediaKind, MenuEntry,
+    NativeCommand, PageAnswer, PageRequest, PageSecurity, RuntimeEvent, SiteCertificate,
+    WebviewEvent, MAX_MENU_COMMAND,
 };
 
 /// The first id CEF leaves to applications (`MENU_ID_USER_FIRST`).
@@ -140,7 +140,8 @@ pub(crate) struct PageState {
     context_menu: Option<ContextMenuBuilder>,
     /// What the menu on screen was opened on.
     context_target: RefCell<Option<ContextTarget>>,
-    find: Cell<FindResult>,
+    find: Cell<FindUpdate>,
+    find_reported: Cell<bool>,
     last_find_query: RefCell<String>,
     last_find_scrolled: Cell<Option<(i32, i32)>>,
     download_dir: PathBuf,
@@ -177,7 +178,8 @@ impl PageState {
             next_id: Cell::new(1),
             context_menu,
             context_target: RefCell::new(None),
-            find: Cell::new(FindResult::default()),
+            find: Cell::default(),
+            find_reported: Cell::new(false),
             last_find_query: RefCell::new(String::new()),
             last_find_scrolled: Cell::new(None),
             download_dir,
@@ -199,11 +201,32 @@ impl PageState {
     }
 
     pub(crate) fn find_result(&self) -> FindResult {
-        self.find.get()
+        self.find.get().result
+    }
+
+    pub(crate) fn find_update(&self) -> Option<FindUpdate> {
+        self.find_reported.get().then(|| self.find.get())
+    }
+
+    /// Preserve the count shown by the bar while a new result is pending.
+    pub(crate) fn invalidate_find_update(&self) {
+        self.find_reported.set(false);
+    }
+
+    fn report_find(&self, result: FindResult, rect: Option<&Rect>) {
+        let selection_rect = rect
+            .filter(|r| result.active > 0 && r.width > 0 && r.height > 0)
+            .map(|r| [r.x, r.y, r.width, r.height]);
+        self.find.set(FindUpdate {
+            result,
+            selection_rect,
+        });
+        self.find_reported.set(true);
     }
 
     pub(crate) fn clear_find_result(&self) {
-        self.find.set(FindResult::default());
+        self.invalidate_find_update();
+        self.find.set(FindUpdate::default());
         self.last_find_query.borrow_mut().clear();
         self.last_find_scrolled.set(None);
     }
@@ -1264,11 +1287,12 @@ wrap_find_handler! {
             active_match_ordinal: ::std::os::raw::c_int,
             final_update: ::std::os::raw::c_int,
         ) {
-            self.page.find.set(FindResult {
+            let result = FindResult {
                 count: count.max(0) as u32,
                 active: active_match_ordinal.max(0) as u32,
                 finished: final_update != 0,
-            });
+            };
+            self.page.report_find(result, selection_rect);
             if final_update != 0 && count > 0 && active_match_ordinal > 0 {
                 if let Some(rect) = selection_rect {
                     if (rect.width > 0 || rect.height > 0)
@@ -1570,6 +1594,41 @@ mod tests {
             false,
             false,
         )
+    }
+
+    #[test]
+    fn find_observations_do_not_reuse_a_previous_selection() {
+        let page = test_page_state(PathBuf::new());
+        let result = FindResult {
+            count: 3,
+            active: 2,
+            finished: true,
+        };
+        let rect = Rect {
+            x: 17,
+            y: 3200,
+            width: 100,
+            height: 16,
+        };
+        assert!(page.find_update().is_none());
+        page.report_find(result, Some(&rect));
+        assert_eq!(
+            page.find_update().unwrap().selection_rect,
+            Some([17, 3200, 100, 16])
+        );
+
+        page.invalidate_find_update();
+        assert!(page.find_update().is_none());
+        assert_eq!(page.find_result(), result);
+        page.report_find(result, Some(&Rect::default()));
+        assert_eq!(page.find_update().unwrap().selection_rect, None);
+        page.report_find(result, None);
+        assert_eq!(page.find_update().unwrap().selection_rect, None);
+        page.report_find(FindResult::default(), Some(&rect));
+        assert_eq!(page.find_update().unwrap().selection_rect, None);
+        page.clear_find_result();
+        assert!(page.find_update().is_none());
+        assert_eq!(page.find_result(), FindResult::default());
     }
 
     #[test]

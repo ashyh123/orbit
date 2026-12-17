@@ -1,0 +1,343 @@
+#![cfg(unix)]
+
+//! BUG-103: fake a host that misses deadlines and sends plausible but unrelated replies.
+
+use gpui_pilot::client::{LazySession, SocketClient};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+struct Host {
+    dir: PathBuf,
+    path: PathBuf,
+    listener: UnixListener,
+}
+
+impl Host {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("pilot-{}-{nonce}", std::process::id()));
+        let path = dir.join("ui.sock");
+        assert!(path.as_os_str().len() <= 103);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self {
+            dir,
+            path,
+            listener,
+        }
+    }
+
+    fn accept(&self) -> Peer {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(LIMIT)).unwrap();
+                    stream.set_write_timeout(Some(LIMIT)).unwrap();
+                    return Peer(BufReader::new(stream));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::park_timeout(Duration::from_millis(5));
+                }
+                Err(e) => panic!("Expected a new connection: {e}"),
+            }
+        }
+    }
+
+    fn handshake(&self) -> Peer {
+        let mut peer = self.accept();
+        let hello = peer.next("hello");
+        assert_eq!(hello["params"]["protocol"], 1);
+        peer.reply(&hello, json!({"protocol":1, "channel":"cli"}));
+        peer
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Peer(BufReader<UnixStream>);
+
+impl Peer {
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("expected a request")
+    }
+
+    fn next(&mut self, op: &str) -> Value {
+        let request = self.read();
+        if op == "hello" {
+            assert_eq!(request["method"], "hello");
+        } else {
+            assert_eq!(request["method"], "test_ui");
+            assert_eq!(request["params"]["op"], op);
+        }
+        request
+    }
+
+    fn reply(&mut self, request: &Value, result: Value) {
+        writeln!(
+            self.0.get_mut(),
+            "{}",
+            json!({"id":request["id"],"result":result})
+        )
+        .unwrap();
+    }
+
+    fn list(&mut self) {
+        let request = self.next("list_windows");
+        self.reply(
+            &request,
+            json!({"windows":[{"window":2,"kind":"settings"}]}),
+        );
+    }
+
+    fn closed(&mut self) {
+        let mut line = String::new();
+        assert_eq!(
+            self.0.read_line(&mut line).unwrap(),
+            0,
+            "unexpected replay or evidence: {line}"
+        );
+    }
+}
+
+fn frame() -> Value {
+    json!({
+        "ready":true,"window":2,"surface":3,"frame":4,"layer":"browser","focus":"page","state":{},
+        "nodes":[{"key":"private-key","token":"private-token","focus_key":"private-focus",
+                  "role":"Window","name":"App","id":"root","children":[],"bounds":[0,0,800,600]}]
+    })
+}
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn timeout_then_windows(mcp: bool, partial: bool) {
+    let host = Host::new();
+    let out = host.dir.join("out");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gpui-pilot"));
+    if mcp {
+        command.arg("--mcp");
+    }
+    let mut process = Process(
+        command
+            .env("HOME", &host.dir)
+            .arg("--socket")
+            .arg(&host.path)
+            .args(["--method", "test_ui"])
+            .arg("--out")
+            .arg(&out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = process.0.stdin.take().unwrap();
+    for (step, mut cmd) in [
+        json!({"op":"windows"}),
+        if mcp {
+            json!({"op":"wait_for","target":{"role":"Window"},"timeout":0.1})
+        } else {
+            json!({"op":"expect","state":{"tab_count":3},"timeout":0.1})
+        },
+        json!({"op":"windows"}),
+        json!({"op":"snapshot"}),
+        json!({"op":"press","key":"cmd-shift-t"}),
+        json!({"op":"windows"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if mcp {
+            let op = cmd.as_object_mut().unwrap().remove("op").unwrap();
+            cmd = json!({"jsonrpc":"2.0","id":step+1,"method":"tools/call",
+                "params":{"name":format!("ui_{}",op.as_str().unwrap()),"arguments":cmd}});
+        }
+        writeln!(stdin, "{cmd}").unwrap();
+    }
+    drop(stdin);
+
+    let mut first = host.handshake();
+    first.list();
+    let delayed = first.next("observe");
+    let mut stale = frame();
+    stale["png"] = json!("private-png");
+    let late = format!("{}\n", json!({"id":delayed["id"],"result":stale}));
+    let split = if partial { late.len() / 2 } else { 0 };
+    first
+        .0
+        .get_mut()
+        .write_all(&late.as_bytes()[..split])
+        .unwrap();
+    // Wait for the deadline through EOF, never by racing a fixed sleep.
+    first.closed();
+    let _ = first.0.get_mut().write_all(&late.as_bytes()[split..]);
+
+    let mut second = host.handshake();
+    second.list();
+    loop {
+        let request = second.read();
+        if request["params"]["op"] == "press" {
+            assert_eq!(request["params"]["guard"]["token"], "private-token");
+            // An ACK with a different ID cannot prove this dispatch.
+            let wrong = json!({"id":0,"result":{"dispatched":true,"frame":4}});
+            writeln!(second.0.get_mut(), "{wrong}").unwrap();
+            break;
+        }
+        assert_eq!(request["params"]["op"], "observe");
+        second.reply(&request, frame());
+    }
+    second.closed();
+    let mut third = host.handshake();
+    third.list();
+    third.closed();
+
+    let stdout = BufReader::new(process.0.stdout.take().unwrap());
+    let replies: Vec<Value> = stdout
+        .lines()
+        .take(6)
+        .map(|line| {
+            let text = line.unwrap();
+            assert!(!text.contains("private-"), "{text}");
+            let reply: Value = serde_json::from_str(&text).unwrap();
+            if mcp {
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap()
+            } else {
+                reply
+            }
+        })
+        .collect();
+    assert!(process.0.wait().unwrap().success());
+    assert_eq!(replies.len(), 6);
+    for (i, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["step"], i + 1);
+        match i + 1 {
+            2 | 5 => {
+                assert_eq!(reply["ok"], false);
+                assert_eq!(reply["code"], "disconnected");
+                assert!(reply.get("screenshot").is_none());
+            }
+            4 => assert_eq!(reply["ok"], true),
+            _ => {
+                assert_eq!(reply["ok"], true);
+                assert_eq!(reply["windows"][0]["window"], 2);
+                assert!(reply.get("nodes").is_none());
+            }
+        }
+    }
+    let trace = fs::read_to_string(out.join("steps.json")).unwrap();
+    assert!(!trace.contains("private-"));
+    let steps: Vec<Value> = serde_json::from_str(&trace).unwrap();
+    assert_eq!(steps.len(), 6);
+    assert!(steps[4].get("after").is_none());
+}
+
+#[test]
+fn shell_reconnects_after_a_late_line_and_never_replays_a_press() {
+    timeout_then_windows(false, false);
+}
+
+#[test]
+fn mcp_reconnects_after_a_partial_line_and_never_replays_a_press() {
+    timeout_then_windows(true, true);
+}
+
+#[test]
+fn wrong_shape_invalidates_pinned_window_and_refs_until_explicit_reselection() {
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let server = thread::spawn(move || {
+        let mut first = host.handshake();
+        first.list();
+        let observe = first.next("observe");
+        assert_eq!(observe["params"]["window"], 2);
+        first.reply(&observe, frame());
+        let wrong = first.next("list_windows");
+        first.reply(&wrong, frame());
+        first.closed();
+
+        let mut second = host.handshake();
+        second.list();
+        second.list();
+        let observe = second.next("observe");
+        assert_eq!(observe["params"]["window"], 2);
+        second.reply(&observe, frame());
+        second.closed();
+    });
+
+    let select = json!({"op":"select_window","window":2});
+    let initial = session.request(select.clone());
+    assert_eq!(initial["ok"], true);
+    let old = &initial["nodes"][0]["ref"];
+    let bad = session.request(json!({"op":"windows"}));
+    assert_eq!(bad["code"], "disconnected");
+    assert!(!bad.to_string().contains("private-"));
+    let listing = session.request(json!({"op":"windows"}));
+    assert_eq!(listing["selection_required"], true);
+    assert_eq!(listing["selected_window"], Value::Null);
+    assert_eq!(
+        session.request(json!({"op":"snapshot"}))["code"],
+        "stale_ref"
+    );
+    let new = session.request(select);
+    assert_eq!(new["ok"], true);
+    assert_ne!(old, &new["nodes"][0]["ref"]);
+    assert_eq!(
+        session.request(json!({"op":"find","target":old}))["code"],
+        "stale_ref"
+    );
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn unterminated_handshake_and_wrong_protocol_permanently_close_the_stream() {
+    for reply in [
+        r#"{"id":1,"result":{"protocol":1}}"#,
+        "{\"id\":1,\"result\":{\"protocol\":2}}\n",
+    ] {
+        let host = Host::new();
+        let mut client = SocketClient::connect(&host.path, "test_ui").unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = host.accept();
+            peer.next("hello");
+            peer.0.get_mut().write_all(reply.as_bytes()).unwrap();
+            peer.0
+                .get_ref()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            peer.closed();
+        });
+        assert_eq!(client.hello().unwrap_err().code, "disconnected");
+        assert_eq!(client.hello().unwrap_err().code, "disconnected");
+        server.join().unwrap();
+    }
+}

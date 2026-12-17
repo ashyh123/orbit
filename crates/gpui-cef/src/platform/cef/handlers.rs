@@ -288,6 +288,12 @@ wrap_render_handler! {
             1
         }
 
+        fn on_scroll_offset_changed(&self, _browser: Option<&mut Browser>, x: f64, y: f64) {
+            self.state.shared.set_scroll_offset(
+                (x.is_finite() && y.is_finite()).then_some((x, y))
+            );
+        }
+
         /// Where the text being composed sits on screen. macOS needs this to put
         /// the IME candidate window next to the caret rather than in the corner.
         fn on_ime_composition_range_changed(
@@ -736,6 +742,8 @@ wrap_load_handler! {
                 return;
             };
             self.state.shared.reset_close_consent();
+            self.state.shared.set_scroll_offset(None);
+            self.state.page.invalidate_find_update();
             self.state.page.cancel_sign_ins();
             // A new page's first document is in. A web page says when it has
             // painted, and is waited for that long at most; any other has no

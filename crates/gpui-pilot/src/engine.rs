@@ -59,7 +59,7 @@ pub fn control(
     id: NodeId,
     n: &Node,
     focus: Option<NodeId>,
-    state: &Value,
+    context: &Value,
 ) -> Option<(Value, Option<Position>)> {
     let root = n.role() == Role::Window;
     let view = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
@@ -105,16 +105,9 @@ pub fn control(
         value["disabled"] = json!(true);
     }
     if root {
-        // Guard window-level shortcuts against a change of active view/tab even with identical titles.
-        value["focus_key"] = json!([
-            focus.map(|f| f.0.to_string()),
-            state["active_space_id"],
-            state["active_tab_id"],
-            state["active_tab_url"],
-            state["spaces_overview"]
-        ]);
+        value["focus_key"] = json!(focus.map(|f| f.0.to_string()));
     }
-    value["token"] = json!(token(&value));
+    value["token"] = json!(token(&(&value, context)));
     value["children"] = json!(n
         .children()
         .iter()
@@ -157,7 +150,7 @@ pub fn act(
     cx: &mut App,
     op: Operation,
     guard: &Value,
-    state: &Value,
+    context: &Value,
 ) -> Result<Value> {
     let (tree, focus, frame) = w.ui_review_frame().ok_or_else(stale)?;
     let expected = guard["token"].as_str().ok_or_else(stale)?;
@@ -165,7 +158,7 @@ pub fn act(
         .nodes
         .iter()
         .find_map(|(key, n)| {
-            let (val, pos) = control(w, *key, n, focus, state)?;
+            let (val, pos) = control(w, *key, n, focus, context)?;
             (val["token"] == expected).then_some((val, pos))
         })
         .ok_or_else(stale)?;
@@ -286,9 +279,10 @@ fn observe_surface<H: UiReviewHost>(
 ) -> Result<CapturedFrame> {
     let (layer, input) = match &surface.overlay {
         Some(ov) => (ov.layer, ov.window),
-        None => ("browser", surface.primary),
+        None => (host.primary_layer(), surface.primary),
     };
 
+    let context = host.guard_context(&surface.state);
     let mut base_origin: Option<(f32, f32, f32)> = None;
     let mut base_image = None;
     let mut overlay_layer = None;
@@ -319,8 +313,7 @@ fn observe_surface<H: UiReviewHost>(
                     if is_input {
                         focus = host.focus_kind(&view, window, cx);
                         for (id, node) in &tree.nodes {
-                            if let Some((value, _)) =
-                                control(window, *id, node, focused, &surface.state)
+                            if let Some((value, _)) = control(window, *id, node, focused, &context)
                             {
                                 nodes.push(value);
                             }
@@ -450,9 +443,10 @@ where
         respond(Err(stale()));
         return;
     }
+    let context = host.guard_context(&surface.state);
     let reply = input
         .update(cx, |_, w, cx| {
-            inspect(w, cx, |w, cx| act(w, cx, op, &guard, &surface.state))
+            inspect(w, cx, |w, cx| act(w, cx, op, &guard, &context))
         })
         .map_err(|_| stale())
         .and_then(|r| r);

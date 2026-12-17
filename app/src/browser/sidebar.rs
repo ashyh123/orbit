@@ -315,6 +315,37 @@ fn sidebar_footer_pill(
         .child(label)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FilterAction {
+    Close,
+    Activate(u64),
+    KeepOpen,
+}
+
+/// Use the same per-tab match as the rendered rows. A split partner may be
+/// shown alongside a match, but only counts if it matches in its own right.
+fn sidebar_filter_action(
+    key: &gpui::Keystroke,
+    committed: Option<&str>,
+    tabs: impl Iterator<Item = (u64, String, String)>,
+) -> Option<FilterAction> {
+    let query = committed?.trim();
+    match FieldKey::of(key)? {
+        FieldKey::Cancel => Some(FilterAction::Close),
+        FieldKey::Submit { .. } if query.is_empty() || key.modifiers.modified() => {
+            Some(FilterAction::KeepOpen)
+        }
+        FieldKey::Submit { .. } => {
+            let mut matches =
+                tabs.filter(|(_, label, url)| super::tabs::tab_matches_query(label, url, query));
+            Some(match matches.next() {
+                Some((id, ..)) if matches.next().is_none() => FilterAction::Activate(id),
+                _ => FilterAction::KeepOpen,
+            })
+        }
+    }
+}
+
 impl BrowserWindow {
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         if self.has_no_sidebar() {
@@ -660,6 +691,38 @@ impl BrowserWindow {
         }
     }
 
+    fn on_sidebar_filter_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.sidebar.sidebar_filter_input.as_ref() else {
+            return;
+        };
+        let Some(action) = sidebar_filter_action(
+            &event.keystroke,
+            input.read(cx).committed_text(),
+            self.tabs()
+                .iter()
+                .map(|tab| (tab.id, tab.label(cx), tab.url(cx))),
+        ) else {
+            return;
+        };
+        cx.stop_propagation();
+        match action {
+            FilterAction::Close => {
+                self.close_sidebar_filter(window, cx);
+                self.focus_page(window, cx);
+            }
+            FilterAction::Activate(id) => {
+                self.close_sidebar_filter(window, cx);
+                self.activate(id, window, cx);
+            }
+            FilterAction::KeepOpen => {}
+        }
+    }
+
     pub(super) fn render_sidebar_filter_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let input = self.sidebar.sidebar_filter_input.clone()?;
         let has_text = !input.read(cx).text().is_empty();
@@ -668,18 +731,7 @@ impl BrowserWindow {
                 .id("sidebar-filter-bar")
                 .role(Role::Group)
                 .aria_label(t("筛选标签页和历史记录", "Filter tabs and history"))
-                .on_key_down(cx.listener(
-                    |this, event: &KeyDownEvent, window, cx| match FieldKey::of(&event.keystroke) {
-                        Some(FieldKey::Cancel) => {
-                            cx.stop_propagation();
-                            this.close_sidebar_filter(window, cx);
-                        }
-                        Some(FieldKey::Submit { .. }) => {
-                            cx.stop_propagation();
-                        }
-                        None => {}
-                    },
-                ))
+                .on_key_down(cx.listener(Self::on_sidebar_filter_key))
                 .flex()
                 .flex_shrink_0()
                 .items_center()
@@ -713,6 +765,7 @@ impl BrowserWindow {
                             cx.stop_propagation();
                             if has_text {
                                 input.update(cx, |input, cx| input.set_text("", false, cx));
+                                window.focus(&this.sidebar.sidebar_filter_focus, cx);
                             } else {
                                 this.close_sidebar_filter(window, cx);
                             }
@@ -2131,6 +2184,51 @@ mod tests {
         assert_eq!(
             sidebar_filter_clear_label(false),
             t("关闭筛选", "Close filter")
+        );
+    }
+
+    fn filter_action(key: &str, query: Option<&str>) -> Option<FilterAction> {
+        sidebar_filter_action(
+            &gpui::Keystroke::parse(key).unwrap(),
+            query,
+            [
+                (1, "Kyoto".into(), "https://example.test/trip".into()),
+                (2, "Osaka".into(), "https://example.test/train".into()),
+            ]
+            .into_iter(),
+        )
+    }
+
+    #[test]
+    fn sidebar_filter_enter_requires_one_matching_open_tab() {
+        assert_eq!(
+            filter_action("enter", Some(" kyOTO ")),
+            Some(FilterAction::Activate(1))
+        );
+        assert_eq!(
+            filter_action("enter", Some("/train")),
+            Some(FilterAction::Activate(2))
+        );
+        for query in ["", "  ", "example", "Tokyo"] {
+            assert_eq!(
+                filter_action("enter", Some(query)),
+                Some(FilterAction::KeepOpen)
+            );
+        }
+        assert_eq!(
+            filter_action("cmd-enter", Some("Kyoto")),
+            Some(FilterAction::KeepOpen)
+        );
+    }
+
+    #[test]
+    fn sidebar_filter_leaves_composition_to_the_input_method() {
+        assert_eq!(filter_action("escape", None), None);
+        assert_eq!(filter_action("enter", None), None);
+        assert_eq!(filter_action("left", Some("Osaka")), None);
+        assert_eq!(
+            filter_action("escape", Some("Osaka")),
+            Some(FilterAction::Close)
         );
     }
 }

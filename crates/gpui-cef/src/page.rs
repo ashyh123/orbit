@@ -259,6 +259,16 @@ pub struct FindResult {
     pub finished: bool,
 }
 
+/// The result and geometry from one CEF find notification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindUpdate {
+    pub result: FindResult,
+    /// [x, y, width, height] in CEF window coordinates at notification time.
+    /// May be absent even with a match. Scrolling can move the highlight
+    /// without another notification.
+    pub selection_rect: Option<[i32; 4]>,
+}
+
 /// How the page on show reached the browser.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageSecurity {

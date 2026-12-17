@@ -28,6 +28,21 @@ fn ordered_windows(cx: &App) -> Vec<gpui::AnyWindowHandle> {
 }
 
 impl UiReviewHost for SednaUiReviewHost {
+    fn primary_layer(&self) -> &'static str {
+        "browser"
+    }
+
+    fn guard_context(&self, state: &serde_json::Value) -> serde_json::Value {
+        json!([
+            state["window_kind"],
+            state["active_space_id"],
+            state["active_tab_id"],
+            state["active_tab_url"],
+            state["spaces_overview"],
+            state["panes"]
+        ])
+    }
+
     fn surface(&self, cx: &App) -> Result<HostSurface, PilotError> {
         let browser = browser_windows_front_first(cx)
             .find(|handle| {
@@ -42,7 +57,7 @@ impl UiReviewHost for SednaUiReviewHost {
         let overlay = view
             .review_overlay()
             .map(|(layer, window)| OverlaySurface { layer, window });
-        let state = view.verify_visible_state(cx);
+        let state = view.review_visible_state(cx);
         Ok(HostSurface {
             primary: browser.into(),
             overlay,
@@ -116,19 +131,10 @@ impl UiReviewHost for SednaUiReviewHost {
                 let overlay = view
                     .review_overlay()
                     .map(|(layer, window)| OverlaySurface { layer, window });
-                let mut state = view.verify_visible_state(cx);
-                let kind = if view.is_private() {
-                    "private"
-                } else {
-                    "browser"
-                };
-                if let Some(obj) = state.as_object_mut() {
-                    obj.insert("window_kind".to_owned(), json!(kind));
-                }
                 return Ok(HostSurface {
                     primary: browser.into(),
                     overlay,
-                    state,
+                    state: view.review_visible_state(cx),
                 });
             }
             if let Some(settings) = handle.downcast::<SettingsWindow>() {

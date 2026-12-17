@@ -8,7 +8,17 @@ use crate::client::{LazySession, Session};
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
+    let expectation = json!({
+        "type": "object", "additionalProperties": false, "minProperties": 1,
+        "properties": {
+            "state": { "type": "object", "minProperties": 1 },
+            "layer": { "type": "string" }, "focus": { "type": "string" },
+            "target": { "type": "object", "minProperties": 1 },
+            "count": { "type": "integer", "minimum": 0 },
+            "timeout": { "type": "number", "exclusiveMinimum": 0, "maximum": 60 }
+        }
+    });
+    let mut tools = vec![
         json!({
             "name": "ui_windows",
             "description": "List open inspectable application windows front-to-back.",
@@ -27,8 +37,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ui_snapshot",
-            "description": "Settle layout and observe the current UI accessibility tree without taking a screenshot.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "Observe the UI tree. Pass the latest revision as since to wait for a change. Check changed and reuse the new revision.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "since": {"type": "integer", "minimum": 1},
+                    "timeout": {"type":"number", "exclusiveMinimum": 0, "maximum": 60}
+                }
+            }
         }),
         json!({
             "name": "ui_screenshot",
@@ -145,18 +161,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "ui_expect",
             "description": "Poll until state, layer, focus, or selector target assertions hold.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "state": { "type": "object" },
-                    "layer": { "type": "string" },
-                    "focus": { "type": "string" },
-                    "target": { "type": "object" },
-                    "count": { "type": "integer" },
-                    "timeout": { "type": "number" }
-                },
-                "additionalProperties": false
-            }
+            "inputSchema": expectation
         }),
         json!({
             "name": "ui_wait_for",
@@ -189,7 +194,20 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+    for tool in &mut tools {
+        if tool["name"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("ui_"))
+            .is_some_and(|op| crate::protocol::ACTIONS.contains(&op))
+        {
+            tool["inputSchema"]["properties"]["expect"] = expectation.clone();
+            tool["inputSchema"]["properties"]["expect"]["description"] = json!(
+                "Optional postcondition. Input is dispatched once, then only observations are retried. Check outcome before taking any further action."
+            );
+        }
+    }
+    tools
 }
 
 fn rpc_ok(id: Value, result: Value) -> Value {
