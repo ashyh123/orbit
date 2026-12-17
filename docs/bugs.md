@@ -107,6 +107,11 @@
 | [BUG-097](#bug-097) | 已修复 | [P3] 短窗口的新标签页字标被裁切，向上滚动也无法完整显示 | `app/src/browser/ntp.rs` | 2026-12-17 |
 | [BUG-098](#bug-098) | 已修复 | [P3] 使用 Bing 时可选中 Google 标志，实际仍显示 Sedna 且无说明 | `app/src/browser/ntp.rs` | 2026-12-17 |
 | [BUG-099](#bug-099) | 已修复 | [P2] 新标签页点“自定义”收起面板时会误打开下面的最近网页 | `app/src/browser/ntp.rs` | 2026-12-17 |
+| [BUG-100](#bug-100) | 已修复 | [P2] 默认设置下侧栏“筛选标签页与历史记录”找不到刚关闭的网页 | `app/src/browser/sidebar.rs` | 2026-12-17 |
+| [BUG-101](#bug-101) | 已修复 | [P2] 切换空间后沿用上一空间的侧栏筛选词，当前标签没有可见项或空结果提示 | `app/src/browser/{spaces,sidebar}.rs` | 2026-12-17 |
+| [BUG-102](#bug-102) | 已修复 | [P3] 侧栏筛选有文字时，语义按钮名为“关闭筛选”但点击只清空文字 | `app/src/browser/sidebar.rs` | 2026-12-17 |
+| [BUG-103](#bug-103) | 已修复 | [P1] Pilot 等待超时后错用迟到的回复，已执行的操作报失败，窗口列表返回快照 | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
+| [BUG-104](#bug-104) | 已修复 | [P2] Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
 
 ---
 
@@ -1211,3 +1216,53 @@
 - **根因** 右下角绝对定位的“自定义”按钮缺少 `.occlude()`，抽屉展开导致主栏变窄后按钮正好盖在“继续浏览”历史行上，鼠标悬停与点击穿透到底层行触发跳转。
 - **修复** 为 `render_ntp_customize_pill` 增加 `.occlude()` 并确保事件阻止冒泡，隔绝底层命中。
 - **验证** `cargo test -p orbit-browser -- ntp` 通过；提交 `444752a`。
+
+---
+
+<a id="bug-100"></a>
+## BUG-100　默认设置下侧栏“筛选标签页与历史记录”找不到刚关闭的网页
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/sidebar.rs`
+- **根因** 默认开启 Agent（`agents=true`）时，`render_task_history_slot` 只在无任务且关闭 Agent 时才回退渲染 `render_recent_records`；筛选模式下即使无任务也直接返回 `None` 或仅显示任务，跳过了刚关闭标签与网页历史。
+- **修复** 筛选状态下（`!query.is_empty()`）无论 `agents_enabled` 开关如何，均合并展示匹配的 Agent 任务与匹配网页最近/历史记录（保持隐私隔离与 URL 去重），并扩大筛选时的历史/归档拉取上限。
+- **验证** `app/src/browser/sidebar.rs` 新增筛选合并、隐私隔离与去重单测；提交 `ec06d62`。
+
+---
+
+<a id="bug-101"></a>
+## BUG-101　切换空间后沿用上一空间的侧栏筛选词，当前标签没有可见项或空结果提示
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/{spaces,sidebar}.rs`
+- **根因** 侧栏筛选状态保存在窗口级 `SidebarState`，`enter_space` 切空间时未清理筛选条件；且 `render_space_tabs` 在筛选无匹配标签时直接显示空白，缺少零结果提示与清除入口。
+- **修复** 在 `enter_space` 切换到另一空间时调用 `reset_sidebar_filter` 清空筛选并恢复合理焦点；在 `render_space_tabs` 零结果时渲染 `#sidebar-filter-empty` 提示与 `#sidebar-filter-empty-clear` 一键清除按钮。
+- **验证** `app/src/browser/sidebar.rs` 单测覆盖切空间清理与空结果判定；提交 `ec06d62`。
+
+---
+
+<a id="bug-102"></a>
+## BUG-102　侧栏筛选有文字时，语义按钮名为“关闭筛选”但点击只清空文字
+
+- **状态** `已修复` · P3 · 2026-12-17 · `app/src/browser/sidebar.rs`
+- **根因** `#sidebar-filter-clear` 点击逻辑按 `has_text` 区分清空文字与关闭筛选，但 `.aria_label` 始终硬编码为“关闭筛选”。
+- **修复** 提取 `sidebar_filter_clear_label(has_text)`，有文字时返回“清空筛选条件” / `Clear filter`，无文字时返回“关闭筛选” / `Close filter`。
+- **验证** `app/src/browser/sidebar.rs` 单测验证两种状态下的语义标签；提交 `ec06d62`。
+
+---
+
+<a id="bug-103"></a>
+## BUG-103　Pilot 等待超时后错用迟到的回复，已执行的操作报失败，窗口列表返回快照
+
+- **状态** `已修复` · P1 · 2026-12-17 · `crates/gpui-pilot/src/client.rs`
+- **根因** `SocketClient::call_with_timeout` 仅按行读取下一条响应，既未核对响应 `id`，也未在超时或残帧后作废连接；后续 `windows()` 或 `observe` 会误读前一次请求的迟到回复，且 `windows()` 未校验结果结构而透传快照字段。
+- **修复** 为 `SocketClient` 增加 `poisoned` 状态：在写失败、读超时、EOF、残帧、JSON 错或 `id` 不匹配时立即毒化连接并报 `disconnected`；`PilotSession` 置 `transport_failed`、作废旧 `frame`、跳过脏连接失败取证（保留 `trace`），并严格校验 `windows()` 与 `observe_until()` 返回结构。
+- **验证** `crates/gpui-pilot/src/client.rs` 新增 5 组 `UnixListener` mock 单测并通过 `cargo test -p gpui-pilot`（19 unit + 9 integration）；提交 `6e8bbf6`。
+
+---
+
+<a id="bug-104"></a>
+## BUG-104　Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置
+
+- **状态** `已修复` · P2 · 2026-12-17 · `crates/gpui-cef/src/platform/cef/{mod,page}.rs`
+- **根因** 上游 CEF 158（Chromium 8127）`CefBrowserHost::Find` 传给 `StartFinding` 的 `scroll_to_match` 为 `false`，且 `Webview::find` 总是传 `find_next=1`、`on_find_result` 忽略了 `selection_rect`，导致仅更新匹配数/序号而页面停在 `scrollY = 0`。
+- **修复** 在 `PageState` 追踪 `last_find_query` 与 `last_find_scrolled`，区分首次查找与步进；在 `on_find_result` 对有效屏外最终命中通过 `find_scroll_into_view_js`（按缩放换算视口 DIP 矩形，优先 `window.scrollBy` 并兼容 SPA 内部滚动容器）将命中项居中滚入视口并标记重绘。
+- **验证** `cargo test -p gpui-cef` 204 项单测通过（覆盖首次/步进、`should_scroll_find_match` 去重、视口内不滚动、屏外居中与缩放计算）；提交 `5b6e330`。
