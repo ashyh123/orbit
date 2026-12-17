@@ -53,6 +53,49 @@ pub(super) fn main_island_left(sidebar_width: f32, docked: f32, inset_island: bo
     collapsed_left + ((sidebar_width + SIDEBAR_DIVIDER_GAP) - collapsed_left) * docked
 }
 
+/// Titlebar `(pad_top, height, pad_left)` for the sidebar header in each layout.
+pub(super) fn sidebar_titlebar_geometry(layout: SidebarLayout) -> (f32, f32, f32) {
+    match layout {
+        SidebarLayout::Fullscreen => (0., TITLEBAR_HEIGHT, 0.),
+        SidebarLayout::Window => (
+            0.,
+            TITLEBAR_HEIGHT,
+            sidebar_toggle_left(false) - SIDEBAR_PAD_X,
+        ),
+        SidebarLayout::Peeking => (
+            MAIN_ISLAND_INSET + 1.,
+            TITLEBAR_HEIGHT + MAIN_ISLAND_INSET + 1.,
+            sidebar_toggle_left(false) - SIDEBAR_PAD_X + MAIN_ISLAND_INSET + 1.,
+        ),
+    }
+}
+
+/// Window coordinates `(left_x, center_y)` of the sidebar toggle button inside
+/// the sidebar titlebar.
+pub(super) fn sidebar_titlebar_toggle_pos(layout: SidebarLayout) -> (f32, f32) {
+    let (pad_top, height, pad_left) = sidebar_titlebar_geometry(layout);
+    (SIDEBAR_PAD_X + pad_left, pad_top + (height - pad_top) / 2.)
+}
+
+/// Window coordinates `(left_x, center_y)` of the collapsed sidebar toggle
+/// button inside the top toolbar.
+pub(super) fn collapsed_toolbar_toggle_pos(inset_island: bool, fullscreen: bool) -> (f32, f32) {
+    let island_offset = if inset_island {
+        MAIN_ISLAND_INSET + 1.
+    } else {
+        0.
+    };
+    let left_pad = if fullscreen {
+        MAIN_ISLAND_TOOLBAR_PAD_X
+    } else {
+        TRAFFIC_LIGHTS_WIDTH
+    };
+    (
+        island_offset + left_pad,
+        island_offset + TITLEBAR_HEIGHT / 2.,
+    )
+}
+
 /// Desired macOS traffic light origin for the current sidebar/island state.
 pub(super) fn effective_traffic_lights_origin(
     inset_island: bool,
@@ -491,24 +534,19 @@ impl BrowserWindow {
                 }),
             ));
 
-        let strip = div()
+        let (pad_top, height, pad_left) = sidebar_titlebar_geometry(layout);
+        div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(2.))
-            .h(px(TITLEBAR_HEIGHT))
-            .on_mouse_down(MouseButton::Left, window_drag_handle);
-        match layout {
-            SidebarLayout::Fullscreen => strip
-                .child(self.render_sidebar_toggle("sidebar", cx))
-                .child(div().flex_1())
-                .child(filter_toggle),
-            SidebarLayout::Window => strip
-                .pl(px(sidebar_toggle_left(false) - SIDEBAR_PAD_X))
-                .child(self.render_sidebar_toggle("sidebar", cx))
-                .child(div().flex_1())
-                .child(filter_toggle),
-        }
+            .when(pad_top > 0., |strip| strip.pt(px(pad_top)))
+            .h(px(height))
+            .when(pad_left > 0., |strip| strip.pl(px(pad_left)))
+            .on_mouse_down(MouseButton::Left, window_drag_handle)
+            .child(self.render_sidebar_toggle("sidebar", cx))
+            .child(div().flex_1())
+            .child(filter_toggle)
     }
 
     /// The address pill in the top toolbar: clean full-width pill showing the

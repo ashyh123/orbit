@@ -87,17 +87,21 @@ impl BrowserWindow {
         };
 
         let mut pinned_items: Vec<AnyElement> = Vec::new();
+        let mut pinned_ids: Vec<u64> = Vec::new();
         for tab in &space.favorites {
+            pinned_ids.push(tab.id);
             pinned_items.push(self.render_top_pinned_tab(tab, cx));
         }
         for tab in &space.tabs {
             if tab.pinned {
+                pinned_ids.push(tab.id);
                 pinned_items.push(self.render_top_pinned_tab(tab, cx));
             }
         }
         let has_pinned = !pinned_items.is_empty();
 
         let regular_tabs: Vec<&Tab> = space.tabs.iter().filter(|tab| !tab.pinned).collect();
+        let regular_ids: Vec<u64> = regular_tabs.iter().map(|tab| tab.id).collect();
         let mut regular_items: Vec<AnyElement> = Vec::with_capacity(regular_tabs.len() * 2);
         for (idx, tab) in regular_tabs.iter().enumerate() {
             if idx > 0 {
@@ -115,6 +119,12 @@ impl BrowserWindow {
                 }
             }
             regular_items.push(self.render_top_regular_tab(tab, cx));
+        }
+
+        if self.scroll_active_top_tab.replace(false) {
+            if let Some(ix) = top_tab_scroll_child_index(&pinned_ids, &regular_ids, self.active) {
+                self.top_tabs_scroll.scroll_to_item(ix);
+            }
         }
 
         let new_tab_button =
@@ -172,6 +182,7 @@ impl BrowserWindow {
                     .items_center()
                     .gap(px(3.))
                     .overflow_x_scroll()
+                    .track_scroll(&self.top_tabs_scroll)
                     .children(pinned_items)
                     .when(has_pinned, |strip| {
                         strip.child(
@@ -338,6 +349,35 @@ impl BrowserWindow {
     }
 }
 
+pub(super) fn top_tab_scroll_child_index(
+    pinned_ids: &[u64],
+    regular_ids: &[u64],
+    active_id: Option<u64>,
+) -> Option<usize> {
+    let active = active_id?;
+    if let Some(pos) = pinned_ids.iter().position(|&id| id == active) {
+        return Some(pos);
+    }
+    let mut child_ix = pinned_ids.len();
+    if !pinned_ids.is_empty() {
+        child_ix += 1;
+    }
+    for (idx, &id) in regular_ids.iter().enumerate() {
+        if idx > 0 {
+            let prev_active = regular_ids[idx - 1] == active;
+            let cur_active = id == active;
+            if !prev_active && !cur_active {
+                child_ix += 1;
+            }
+        }
+        if id == active {
+            return Some(child_ix);
+        }
+        child_ix += 1;
+    }
+    None
+}
+
 fn top_pinned_tab_width(renaming: bool) -> f32 {
     if renaming {
         140.
@@ -363,5 +403,48 @@ mod tests {
     fn top_pinned_tab_widens_while_renaming() {
         assert_eq!(top_pinned_tab_width(false), 32.);
         assert!(top_pinned_tab_width(true) > top_pinned_tab_width(false));
+    }
+
+    #[test]
+    fn top_tab_scroll_child_index_accounts_for_pinned_and_dividers() {
+        assert_eq!(top_tab_scroll_child_index(&[], &[1, 2, 3], None), None);
+        assert_eq!(top_tab_scroll_child_index(&[], &[1, 2, 3], Some(99)), None);
+
+        // No pinned tabs: [t1, div, t2, div, t3] with active hiding adjacent dividers.
+        assert_eq!(
+            top_tab_scroll_child_index(&[], &[1, 2, 3], Some(1)),
+            Some(0)
+        );
+        assert_eq!(
+            top_tab_scroll_child_index(&[], &[1, 2, 3], Some(2)),
+            Some(1)
+        );
+        assert_eq!(
+            top_tab_scroll_child_index(&[], &[1, 2, 3], Some(3)),
+            Some(3)
+        );
+
+        // With 2 pinned tabs + 1 pinned divider before regular tabs:
+        // [p10, p11, pin_div, t1, div, t2, div, t3]
+        assert_eq!(
+            top_tab_scroll_child_index(&[10, 11], &[1, 2, 3], Some(10)),
+            Some(0)
+        );
+        assert_eq!(
+            top_tab_scroll_child_index(&[10, 11], &[1, 2, 3], Some(11)),
+            Some(1)
+        );
+        assert_eq!(
+            top_tab_scroll_child_index(&[10, 11], &[1, 2, 3], Some(1)),
+            Some(3)
+        );
+        assert_eq!(
+            top_tab_scroll_child_index(&[10, 11], &[1, 2, 3], Some(2)),
+            Some(4)
+        );
+        assert_eq!(
+            top_tab_scroll_child_index(&[10, 11], &[1, 2, 3], Some(3)),
+            Some(6)
+        );
     }
 }

@@ -1,3 +1,7 @@
+use super::spaces::space_switcher_overflow_edges;
+use super::toolbar::{
+    collapsed_toolbar_toggle_pos, sidebar_titlebar_toggle_pos, MAIN_ISLAND_TOOLBAR_PAD_X,
+};
 use super::*;
 
 #[test]
@@ -683,4 +687,70 @@ fn resolve_clear_unpinned_focus_restores_origin_or_falls_back() {
     assert_eq!(resolve_clear_unpinned_focus(Some(9), &[10, 11]), Some(10));
     assert_eq!(resolve_clear_unpinned_focus(None, &[10, 11]), Some(10));
     assert_eq!(resolve_clear_unpinned_focus(None, &[]), None);
+}
+
+#[test]
+fn sidebar_toggle_five_state_geometry() {
+    // 1. Docked sidebar (Window): unchanged (76, 22) under traffic lights at (14, 15).
+    assert_eq!(
+        sidebar_titlebar_toggle_pos(SidebarLayout::Window),
+        (TRAFFIC_LIGHTS_WIDTH, TITLEBAR_HEIGHT / 2.)
+    );
+    assert_eq!(
+        effective_traffic_lights_origin_for_layout(true, false, true, false),
+        TRAFFIC_LIGHTS_ORIGIN
+    );
+
+    // 2. Collapsed top toolbar toggle (inset island, windowed): (83, 29).
+    let collapsed = collapsed_toolbar_toggle_pos(true, false);
+    assert_eq!(collapsed, (83., 29.));
+
+    // 3. Peeking sidebar (inset island, windowed): exact match (83, 29) with collapsed toolbar.
+    let peeking = sidebar_titlebar_toggle_pos(SidebarLayout::Peeking);
+    assert_eq!(peeking, (83., 29.));
+    assert_eq!(peeking, collapsed);
+
+    // Clearance from inset macOS traffic lights (~52pt wide at x = 20, y = 21, height ~14pt).
+    let traffic_origin = effective_traffic_lights_origin_for_layout(true, false, false, false);
+    let traffic_right_edge = traffic_origin.0 + 52.;
+    let traffic_center_y = traffic_origin.1 + 7.;
+    assert!(peeking.0 - traffic_right_edge >= 10.);
+    assert!((peeking.1 - traffic_center_y).abs() <= 1.);
+
+    // 4. Fullscreen (sidebar & collapsed toolbar): unchanged.
+    assert_eq!(
+        sidebar_titlebar_toggle_pos(SidebarLayout::Fullscreen),
+        (SIDEBAR_PAD_X, TITLEBAR_HEIGHT / 2.)
+    );
+    assert_eq!(
+        collapsed_toolbar_toggle_pos(true, true),
+        (
+            MAIN_ISLAND_INSET + 1. + MAIN_ISLAND_TOOLBAR_PAD_X,
+            MAIN_ISLAND_INSET + 1. + TITLEBAR_HEIGHT / 2.
+        )
+    );
+    assert_eq!(
+        collapsed_toolbar_toggle_pos(false, true),
+        (MAIN_ISLAND_TOOLBAR_PAD_X, TITLEBAR_HEIGHT / 2.)
+    );
+
+    // 5. Top-tabs mode: traffic lights at TOP_TRAFFIC_LIGHTS_ORIGIN, strip offset unchanged.
+    assert_eq!(
+        effective_traffic_lights_origin_for_layout(true, true, false, false),
+        top_tabs::TOP_TRAFFIC_LIGHTS_ORIGIN
+    );
+    assert_eq!(top_tabs::top_tabs_extra_y(true), 40.);
+}
+
+#[test]
+fn space_switcher_scroll_overflow_and_index() {
+    assert_eq!(space_switcher_overflow_edges(0., 0.), (false, false));
+    assert_eq!(space_switcher_overflow_edges(0., 40.), (false, true));
+    assert_eq!(space_switcher_overflow_edges(-20., 40.), (true, true));
+    assert_eq!(space_switcher_overflow_edges(-40., 40.), (true, false));
+
+    let handle = gpui::ScrollHandle::new();
+    assert_eq!(handle.max_offset().x, px(0.));
+    handle.scroll_to_item(0);
+    handle.scroll_to_item(5);
 }

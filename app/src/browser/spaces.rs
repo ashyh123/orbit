@@ -7,6 +7,14 @@ pub(super) struct SpaceMotion {
     pub(super) swipe: Option<Swipe>,
     /// A swipe that was let go short of switching, springing back.
     pub(super) swipe_release: Option<SidebarSlide>,
+    pub(super) space_switcher_scroll: gpui::ScrollHandle,
+}
+
+pub(super) fn space_switcher_overflow_edges(offset_x: f32, max_offset_x: f32) -> (bool, bool) {
+    if max_offset_x <= 0. {
+        return (false, false);
+    }
+    (offset_x < -1., offset_x > -max_offset_x + 1.)
 }
 
 /// A space, as in Arc: its own pinned tabs and Today, and a name, an icon and
@@ -451,6 +459,10 @@ impl BrowserWindow {
         }
         self.active = None;
         self.current = index;
+        self.space_motion
+            .space_switcher_scroll
+            .scroll_to_item(self.current);
+        self.scroll_active_top_tab.set(true);
         let target_space_id = self.spaces[index].id;
         self.spaces[index].delivered_unread = false;
         self.space_motion.swipe = None;
@@ -672,6 +684,9 @@ impl BrowserWindow {
         self.ntp.remove_space(removed.id);
         if self.current > index {
             self.current -= 1;
+            self.space_motion
+                .space_switcher_scroll
+                .scroll_to_item(self.current);
         }
         for tab in removed.tabs.drain(..) {
             let url = tab.url(cx);
@@ -1013,6 +1028,11 @@ impl BrowserWindow {
                 })
         });
 
+        let max_offset_x = f32::from(self.space_motion.space_switcher_scroll.max_offset().x);
+        let offset_x = f32::from(self.space_motion.space_switcher_scroll.offset().x);
+        let (show_left_overflow, show_right_overflow) =
+            space_switcher_overflow_edges(offset_x, max_offset_x);
+
         Some(
             div()
                 .id("sidebar-space-switcher")
@@ -1029,13 +1049,49 @@ impl BrowserWindow {
                 .border_color(rgba(colors().stroke))
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(3.))
-                        .overflow_hidden()
-                        .children(pills),
+                        .child(
+                            div()
+                                .id("sidebar-space-strip-scroll")
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(3.))
+                                .overflow_x_scroll()
+                                .track_scroll(&self.space_motion.space_switcher_scroll)
+                                .children(pills),
+                        )
+                        .when(show_left_overflow, |wrap| {
+                            wrap.child(
+                                div()
+                                    .id("sidebar-space-strip-overflow-left")
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(2.))
+                                    .bottom(px(2.))
+                                    .w(px(6.))
+                                    .rounded_l(px(6.))
+                                    .bg(rgba(colors().stroke)),
+                            )
+                        })
+                        .when(show_right_overflow, |wrap| {
+                            wrap.child(
+                                div()
+                                    .id("sidebar-space-strip-overflow-right")
+                                    .absolute()
+                                    .right_0()
+                                    .top(px(2.))
+                                    .bottom(px(2.))
+                                    .w(px(6.))
+                                    .rounded_r(px(6.))
+                                    .bg(rgba(colors().stroke)),
+                            )
+                        }),
                 )
                 .child(
                     div()

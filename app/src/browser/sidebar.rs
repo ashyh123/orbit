@@ -173,10 +173,13 @@ pub(super) fn ease_out_cubic(t: f32) -> f32 {
 }
 
 /// Where the sidebar is being drawn.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SidebarLayout {
     /// Beside the page, under the traffic lights.
     Window,
+    /// Floating over the inset island while collapsed, matching the inset
+    /// traffic lights and top toolbar toggle.
+    Peeking,
     /// Beside the page in fullscreen, which has no traffic lights.
     Fullscreen,
 }
