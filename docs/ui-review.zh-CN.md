@@ -8,7 +8,7 @@ Sedna 的原生 GPUI 评审引擎已解耦到独立的 [`crates/gpui-pilot/`](..
 
 - **宿主适配层**：`app/src/cli/ui_review.rs` 仅通过 `UiReviewHost` trait（含多窗口 `list_windows` 与 `surface_for_window`）暴露主窗口、附属窗口（如 Settings）、覆盖层（`space_dialog`、`command_bar`、`hub` 等）和可见状态。
 - **独立引擎**：`crates/gpui-pilot` 负责协议解析、令牌校验、2D 命中点采样、输入分发以及主窗口与小尺寸覆盖层的带偏移 alpha 合成截图。
-- **原生 CLI 与 MCP**：除了 `just ui-review`，也可以直接使用 Rust `gpui-pilot` 二进制连接隔离实例的私有 `cli.sock`：
+- **原生 CLI 与 MCP**：`just ui-review` 使用 Cargo 构建并启动 Rust `gpui-pilot`。Python 负责隔离环境、启动和清理，JSONL 和 MCP 共用 Rust 会话。也可以直接连接隔离实例的私有 `cli.sock`：
   - 交互式 JSONL 会话：`gpui-pilot --socket <path>`
   - stdio MCP 服务：`gpui-pilot --socket <path> --mcp`（暴露 16 个工具：`ui_snapshot`、`ui_find`、`ui_click`、`ui_hover`、`ui_drag`、`ui_scroll`、`ui_type`、`ui_press`、`ui_resize`、`ui_diff`、`ui_expect`、`ui_wait_for`、`ui_screenshot`、`ui_note`、`ui_windows`、`ui_select_window`；采用惰性 socket 连接，应用启动前即可响应 `initialize` / `ping` / `tools/list`，应用重启断开时返回 `code: "disconnected"` 并在下次请求时自动重连）
 - **独立导出**：运行 `bash scripts/export_gpui_pilot.sh [--gpui-path <path>] <target-dir>` 可将 `crates/gpui-pilot/` 与 `patches/gpui-ui-review.patch` 导出到空白或不存在的目标目录（拒绝非空目录、文件或符号链接以防覆盖）。`--no-default-features` 可跳过编译 GPUI；若需离线生成 `Cargo.lock` 或使用本地补丁副本，建议直接传入 `--gpui-path vendor/zed/crates/gpui`（将 `gpui` 写为本地 `path` 依赖）。
@@ -29,7 +29,9 @@ just preview
 just ui-review --bundle "target/preview/Sedna Preview.app"
 ```
 
-可选 `--layout top`、`--same-title`、`--language en` 和 `--native`。默认中文、侧边栏、两个不同标题、OSR。后者能把网页像素一起渲染。每轮新建临时 HOME、配置、下载目录、私有 socket 和本地测试站点，核对进程 PID，退出时清理。仅在测试实例使用本轮给定的本地地址。临时配置隔离个人数据，不会限制任意输入指向的网络地址。
+可选 `--layout top`、`--same-title`、`--language en` 和 `--native`。默认中文、侧边栏、两个不同标题、OSR。后者能把网页像素一起渲染。每轮新建临时 HOME、配置、下载目录和私有 socket，核对进程 PID，退出时清理。常规回归仅使用本轮给定的本地测试地址。
+
+真实浏览评审使用 `just ui-review --live`。此模式从 `about:blank` 开始，`pages` 为空，不启动测试站点。用地址栏打开目标网页。可配合布局、语言和渲染选项，不能和 `--same-title` 或 `--check` 混用。临时配置不限制网络访问。输入内容、活动网址和截图可能保存在本地报告中，避免输入个人资料或凭据。
 
 ## 会话示例
 
@@ -51,6 +53,35 @@ just ui-review --bundle "target/preview/Sedna Preview.app"
 {"op":"quit"}
 ```
 
+## 操作一次并验证效果
+
+七种输入动作都可附带与 `ui.expect` 相同的条件。例如依次操作地址栏并取消。
+
+```jsonl
+{"op":"click","target":{"id":"address"},"expect":{"layer":"command_bar","target":{"role":"TextInput","focused":true}}}
+{"op":"press","key":"escape","expect":{"layer":"browser","focus":"page"}}
+```
+
+| `outcome` | 含义 | 下一步 |
+|---|---|---|
+| `not_sent` | 客户端未发送动作 | 检查参数、引用和当前观察 |
+| `rejected` | 宿主明确拒绝 | 重新观察目标 |
+| `unknown` | 没有收到可信的确认 | 重连后核实实际状态，避免重复输入 |
+| `dispatched` | 宿主确认已经分发 | 查看 `ok`、差异和证据，未附条件时另做断言 |
+| `verified` | 观察到了给定条件 | 结合差异、截图和任务目标判断是否完成 |
+
+条件可以在动作前就成立，选择能区分起止状态的断言。动作后的等待只读，不重放输入。原生 CLI 的 `--batch` 读取同样的 JSONL，遇到失败即停止，最后一次输入后必须有成功的内联断言、`expect` 或 `wait_for`。空批次或未验证的批次返回非零退出码。直接使用 CLI 时先请求 `snapshot`。
+
+## 持续观察
+
+取得快照后可请求 `{"op":"snapshot","since":17,"timeout":2}`，把 17 换成本会话最新的 `revision`。客户端在同一条请求内按约 100 毫秒的间隔只读采样，发现控件、层级、焦点、窗口或状态变化时返回 `changed:true`、`diff` 和新快照。无变化时返回 `changed:false`。两种响应都要更新版本和引用。仅帧号、内部校验令牌变化时不会唤醒。过期版本会被拒绝，断线后重新取快照。采样可能错过短暂动画或纯像素变化，调用方需要再次发起等待。
+
+浏览器 `state` 还提供以下证据。
+
+- `window_kind`、`page_mode`、`page_loading`、`can_go_back`、`can_go_forward` 和逻辑窗口坐标 `page_bounds`。
+- `pane_urls` 与 `panes` 顺序相同，省略用户信息、查询参数、片段及不透明地址。原有 `active_tab_url` 仍可能包含完整网址。
+- `find_open`、`find_count`、`find_active`、`find_finished` 和最近一次 CEF 回调的 `find_selection_rect`。序号从 1 开始，0 表示尚无活动项。`page_scroll_offset` 是 OSR 上报的原始滚动值，单位可能和窗口坐标不同。未知值为 `null`。滚动后矩形可能已过期，必须查看截图确认可见性。
+
 ## 选择控件和核对结果
 
 - `ui.snapshot` 返回主窗口 `window`、接收输入的窗口 `surface`、`layer`、`focus`、`state` 和当前层的 `nodes`。独立弹窗打开时只向它分发输入，截图仍合成主窗口与弹窗。元素的 `bounds` 为相对窗口左上角的 `[x,y,宽,高]`，单位为逻辑像素。图片使用设备像素。节点按 `children` 引用组成树。
@@ -62,7 +93,7 @@ just ui-review --bundle "target/preview/Sedna Preview.app"
 - `ui.wait_for` 按选择器轮询等待控件达到指定状态，支持 `target`（选择器对象，不接受快照 `ref`）、`state`（`visible`、`hidden`、`focused`、`enabled`、`disabled`、`hit`，默认 `visible`）和 `timeout`（默认 5 秒，最多 60 秒），返回匹配到的节点列表。
 - `ui.windows` 列出宿主通过 `UiReviewHost::list_windows` 暴露的可用窗口并返回当前 `selected_window`。`ui.select_window` 接受可选整数 `window`（或 `null` 重置回主窗口），校验窗口存在后切换后续 `observe` / 操作的目标窗口（经 `UiReviewHost::surface_for_window` 解析），并清空旧帧重新观察。
 - `settle()` 稳定性判定覆盖窗口 ID、`surface`、`layer`、`focus`、`state` 以及各节点的 `(key, token, bounds, focused)`，即使控件位置尺寸未变，也会等待令牌或状态稳定。
-- 传输层断开（如 `BrokenPipeError`、`ConnectionResetError`、`EOFError`）时，请求会返回结构化的 `{"ok":false,"code":"disconnected","error":...}`，不会对已失败操作自动重试。
+- 读写超时、截断、回复编号或结构不符会作废连接与引用并返回 `disconnected`。下一条命令才重连。若固定过窗口，`windows` 会返回 `selection_required:true`，用 `select_window` 重新指定窗口或明确传 `null`。
 - `ui.screenshot` 保存 PNG 和快照。`ui.note` 接受 `kind`（`task`、`friction`、`defect`、`unverified`）、`text` 和可选 `priority`（P0–P3）。每步写入 `target/ui-review/<run-id>/`，包含 `report.md`、`steps.json`、`run.json`、截图及浏览器日志。退出发 `quit` 或 EOF。交互过程中错误会返回 `ok:false`，可继续探索。脚本验收请用下列命令，失败返回非零。
 
 ```sh

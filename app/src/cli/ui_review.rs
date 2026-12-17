@@ -27,7 +27,19 @@ fn ordered_windows(cx: &App) -> Vec<gpui::AnyWindowHandle> {
     ordered
 }
 
+fn guard_context(state: &serde_json::Value) -> serde_json::Value {
+    BrowserWindow::review_guard_context(state)
+}
+
 impl UiReviewHost for SednaUiReviewHost {
+    fn primary_layer(&self) -> &'static str {
+        "browser"
+    }
+
+    fn guard_context(&self, state: &serde_json::Value) -> serde_json::Value {
+        guard_context(state)
+    }
+
     fn surface(&self, cx: &App) -> Result<HostSurface, PilotError> {
         let browser = browser_windows_front_first(cx)
             .find(|handle| {
@@ -42,7 +54,7 @@ impl UiReviewHost for SednaUiReviewHost {
         let overlay = view
             .review_overlay()
             .map(|(layer, window)| OverlaySurface { layer, window });
-        let state = view.verify_visible_state(cx);
+        let state = view.review_visible_state(cx);
         Ok(HostSurface {
             primary: browser.into(),
             overlay,
@@ -116,19 +128,10 @@ impl UiReviewHost for SednaUiReviewHost {
                 let overlay = view
                     .review_overlay()
                     .map(|(layer, window)| OverlaySurface { layer, window });
-                let mut state = view.verify_visible_state(cx);
-                let kind = if view.is_private() {
-                    "private"
-                } else {
-                    "browser"
-                };
-                if let Some(obj) = state.as_object_mut() {
-                    obj.insert("window_kind".to_owned(), json!(kind));
-                }
                 return Ok(HostSurface {
                     primary: browser.into(),
                     overlay,
-                    state,
+                    state: view.review_visible_state(cx),
                 });
             }
             if let Some(settings) = handle.downcast::<SettingsWindow>() {
@@ -169,4 +172,61 @@ pub(super) fn handle(request: Request, replies: Replies, cx: &mut App) {
         };
         send_reply(&replies, reply);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_guard_context_preserves_space_and_sanitizes_tab_url() {
+        let host = SednaUiReviewHost;
+        let ctx = host.guard_context(&json!({
+            "window_kind": "browser",
+            "active_space_id": 3,
+            "active_tab_id": "t4",
+            "active_tab_url": "https://token:pw@example.com/app?q=1#top",
+            "spaces_overview": false,
+            "panes": ["t4"],
+        }));
+        assert_eq!(ctx["window_kind"], "browser");
+        assert_eq!(ctx["active_space_id"], 3);
+        assert_eq!(ctx["active_tab_id"], "t4");
+        assert_eq!(ctx["active_tab_url"], "https://example.com/app");
+        assert_eq!(ctx["spaces_overview"], false);
+        assert_eq!(ctx["panes"], json!(["t4"]));
+
+        let private = guard_context(&json!({
+            "window_kind": "private",
+            "active_space_id": 3,
+            "active_tab_id": "t4",
+            "active_tab_url": "https://example.com/app",
+            "spaces_overview": false,
+            "panes": ["t4"],
+        }));
+        assert_eq!(private["window_kind"], "private");
+        assert_ne!(private, ctx);
+
+        let overview = guard_context(&json!({
+            "window_kind": "browser",
+            "active_space_id": 3,
+            "active_tab_id": "t4",
+            "active_tab_url": "https://example.com/app",
+            "spaces_overview": true,
+            "panes": ["t4"],
+        }));
+        assert_eq!(overview["spaces_overview"], true);
+        assert!(overview["active_tab_url"].is_null());
+
+        let missing_tab = guard_context(&json!({
+            "window_kind": "browser",
+            "active_space_id": 3,
+            "active_tab_id": null,
+            "active_tab_url": null,
+            "spaces_overview": false,
+            "panes": [],
+        }));
+        assert!(missing_tab["active_tab_id"].is_null());
+        assert!(missing_tab["active_tab_url"].is_null());
+    }
 }

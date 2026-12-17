@@ -169,6 +169,9 @@ pub(crate) struct Shared {
     /// The logical size reported by `RenderHandler::get_view_rect`. Trails
     /// `view_size`: it only changes when a resize is handed to CEF.
     reported_size: Cell<Size<Pixels>>,
+    /// Last OSR scroll notification for this document. Unreported is distinct
+    /// from an observed offset of (0, 0).
+    scroll_offset: Cell<Option<(f64, f64)>>,
     /// The scale factor reported by `RenderHandler::get_screen_info`.
     scale_factor: Cell<f32>,
     /// The latest frame of the page itself.
@@ -363,6 +366,7 @@ impl Shared {
             (frozen, is_frozen, set_frozen, bool),
             (backdrop, backdrop, set_backdrop, u32),
             (broken, is_broken, set_broken, bool),
+            (scroll_offset, scroll_offset, set_scroll_offset, Option<(f64, f64)>),
     );
     shared_accessors!(
         refcell_get_set:

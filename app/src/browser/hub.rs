@@ -2496,14 +2496,23 @@ impl BrowserWindow {
         });
         match opened {
             Ok(handle) => {
-                let sub = cx.subscribe_in(&hub, window, |this, _, event, window, cx| match event {
+                let main_window = window.window_handle();
+                let sub = cx.subscribe(&hub, move |this, _, event, cx| match event {
                     HubEvent::Dismissed { deactivated } => {
                         this.close_hub(cx);
                         if *deactivated {
                             this.page_ui.hub_closed_at = Some(Instant::now());
                         } else {
-                            window.activate_window();
-                            this.focus_page(window, cx);
+                            cx.spawn(async move |this, cx| {
+                                let _ = main_window.update(cx, |_, window, cx| {
+                                    window.activate_window();
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.focus_page(window, cx);
+                                        cx.notify();
+                                    });
+                                });
+                            })
+                            .detach();
                         }
                         cx.notify();
                     }
@@ -2512,9 +2521,19 @@ impl BrowserWindow {
                         let close = *close;
                         if close {
                             this.close_hub(cx);
-                            window.activate_window();
+                            cx.notify();
                         }
-                        this.handle_hub_action(action, close, window, cx);
+                        cx.spawn(async move |this, cx| {
+                            let _ = main_window.update(cx, |_, window, cx| {
+                                if close {
+                                    window.activate_window();
+                                }
+                                let _ = this.update(cx, |this, cx| {
+                                    this.handle_hub_action(action, close, window, cx);
+                                });
+                            });
+                        })
+                        .detach();
                     }
                 });
                 self.page_ui.hub = Some((handle, sub));

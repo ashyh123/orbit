@@ -95,6 +95,25 @@
 | [BUG-085](#bug-085) | 已修复 | [P2] Rust 客户端丢失文档承诺的 disconnected 错误码 | `crates/gpui-pilot/src/{client,mcp}.rs` | 2026-12-16 |
 | [BUG-086](#bug-086) | 已修复 | [P1] 导出 gpui-pilot 到非空目录会覆盖已有项目文件并删除 target | `scripts/export_gpui_pilot.sh` | 2026-12-16 |
 | [BUG-087](#bug-087) | 已修复 | [P2] 导出说明的本地 GPUI 覆盖方式无法在缺少 Zed Git 缓存时离线生成锁文件 | `scripts/export_gpui_pilot.sh`、`docs/ui-review.zh-CN.md`、`crates/gpui-pilot/README.md` | 2026-12-16 |
+| [BUG-088](#bug-088) | 已修复 | [P2] 超长或含换行网页标题双击重命名后未编辑失焦被误锁为自定义名称 | `app/src/browser/{rename,menus}.rs` | 2026-12-17 |
+| [BUG-089](#bug-089) | 已修复 | [P2] 侧边栏收起后悬停滑出时顶部按钮与红绿灯及右侧顶栏错位 | `app/src/browser/{toolbar,sidebar}.rs`、`app/src/browser.rs` | 2026-12-17 |
+| [BUG-090](#bug-090) | 已修复 | [P2] 从“设置及更多”打开页面查找或新建标签页，键盘焦点留在原处 | `app/src/browser/hub.rs` | 2026-12-17 |
+| [BUG-091](#bug-091) | 已修复 | [P2] 侧栏空间切换条会裁掉当前空间，滚动也无法找回选中标记 | `app/src/browser/spaces.rs`、`app/src/browser.rs` | 2026-12-17 |
+| [BUG-092](#bug-092) | 已修复 | [P2] 空间较多时标签右键菜单超出窗口，“关闭标签页”被裁掉 | `app/src/browser/menus.rs` | 2026-12-17 |
+| [BUG-093](#bug-093) | 已修复 | [P2] 删除中间的空间再快速新建，会生成同名同色的移动目标 | `app/src/browser/{spaces_overview,space_dialog,menus}.rs` | 2026-12-17 |
+| [BUG-094](#bug-094) | 已修复 | [P3] 历史记录把内置页面的扩展 ID 当作站点名显示 | `app/src/extensions/history.js`、`app/src/extensions.rs` | 2026-12-17 |
+| [BUG-095](#bug-095) | 已修复 | [P2] 顶部标签栏溢出后，切到首尾或恢复标签不会滚到选中项 | `app/src/browser/{top_tabs,tabs,spaces}.rs`、`app/src/browser.rs` | 2026-12-17 |
+| [BUG-096](#bug-096) | 已修复 | [P2] 新标签页的自定义面板在最小窗口被横向裁掉，关闭按钮不可见 | `app/src/browser/ntp.rs` | 2026-12-17 |
+| [BUG-097](#bug-097) | 已修复 | [P3] 短窗口的新标签页字标被裁切，向上滚动也无法完整显示 | `app/src/browser/ntp.rs` | 2026-12-17 |
+| [BUG-098](#bug-098) | 已修复 | [P3] 使用 Bing 时可选中 Google 标志，实际仍显示 Sedna 且无说明 | `app/src/browser/ntp.rs` | 2026-12-17 |
+| [BUG-099](#bug-099) | 已修复 | [P2] 新标签页点“自定义”收起面板时会误打开下面的最近网页 | `app/src/browser/ntp.rs` | 2026-12-17 |
+| [BUG-100](#bug-100) | 已修复 | [P2] 默认设置下侧栏“筛选标签页与历史记录”找不到刚关闭的网页 | `app/src/browser/sidebar.rs` | 2026-12-17 |
+| [BUG-101](#bug-101) | 已修复 | [P2] 切换空间后沿用上一空间的侧栏筛选词，当前标签没有可见项或空结果提示 | `app/src/browser/{spaces,sidebar}.rs` | 2026-12-17 |
+| [BUG-102](#bug-102) | 已修复 | [P3] 侧栏筛选有文字时，语义按钮名为“关闭筛选”但点击只清空文字 | `app/src/browser/sidebar.rs` | 2026-12-17 |
+| [BUG-103](#bug-103) | 已修复 | [P1] Pilot 等待超时后错用迟到的回复，已执行的操作报失败，窗口列表返回快照 | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
+| [BUG-104](#bug-104) | 已修复 | [P2] Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
+| [BUG-105](#bug-105) | 已修复 | [P2] Pilot 把整数坐标与等值的小数坐标判为不同，窗口尺寸断言误报 | `crates/gpui-pilot/src/protocol.rs` | 2026-12-17 |
+| [BUG-106](#bug-106) | 已修复 | [P2] 首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
 
 ---
 
@@ -1079,3 +1098,194 @@
 - **根因** 导出后的 `Cargo.toml` 固定写入 Zed Git 依赖，在无网络或缺少本地 Zed Git 缓存时 `cargo generate-lockfile --offline` 会因无法解析可选 Git 依赖而失败。
 - **修复** 为 `scripts/export_gpui_pilot.sh` 新增 `--gpui-path <path>` 参数，校验 `<path>/Cargo.toml` 后直接写入本地 `path` 依赖；同步更新脚本提示、`docs/ui-review.zh-CN.md` 与 `crates/gpui-pilot/README.md`。
 - **验证** `scripts/test_ui_review.py` 中 `test_export_with_gpui_path_supports_offline_lockfile`（使用 `--gpui-path vendor/zed/crates/gpui` 导出并离线执行 `cargo generate-lockfile --offline` 通过）。
+
+---
+
+<a id="bug-088"></a>
+## BUG-088　超长或含换行网页标题双击重命名后未编辑失焦被误锁为自定义名称，导致侧栏标题不再随页面更新
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/{rename,menus}.rs`
+- **根因** `name_from` 仅对输入做截断和 `trim` 后与未处理的原始 `page_title` 比较，且 `TextInput::set_text` 预填时会替换换行符；同时重命名框未记录初始文本，导致误双击后原样失焦也触发写入 `tab.name`。
+- **修复** 在 `MenuAndEditState::tab_edit` 记录初始文本，未改动时失焦直接返回；新增共享 `normalize_tab_name` 对 `typed` 与 `page_title` 做一致的去换行、`trim` 与 `MAX_NAME` 截断后再比对。
+- **验证** `cargo test -p orbit-browser -- rename` 覆盖超长中英文标题、换行/空白标题与未编辑失焦场景；提交 `69ce653`。完整排查记录见 `git show 40c8156:docs/bugs.md`。
+
+---
+
+<a id="bug-089"></a>
+## BUG-089　侧边栏收起后悬停滑出（hover-peek）时，顶部侧边栏按钮与红绿灯及右侧顶栏水平/垂直错位且跨状态跳动
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/{toolbar,sidebar}.rs`、`app/src/browser.rs`
+- **根因** 非全屏收起态下红绿灯随主岛外边距偏移至 `(20, 21)`，顶栏切换按钮位于 `(83, 29)`；而悬停滑出侧边栏仍按固定展开态 `(0, 0)` 摆位，按钮落在 `(76, 22)`，形成 `(-7pt, -7pt)` 错位并紧贴绿灯。
+- **修复** 新增 `SidebarLayout::Peeking` 与 `sidebar_titlebar_geometry` 几何计算，在非全屏收起/悬停态为侧边栏顶部栏补齐 `MAIN_ISLAND_INSET + 1` 的顶部和左侧偏移，与收起态顶栏按钮坐标完全重合且不扰动展开/全屏/顶栏布局。
+- **验证** `sidebar_toggle_five_state_geometry` 验证五态窗口坐标及与红绿灯间距；提交 `258eaa6`。完整排查记录见 `git show 736ecca:docs/bugs.md`。
+
+---
+
+<a id="bug-090"></a>
+## BUG-090　从“设置及更多”打开页面查找或新建标签页，键盘焦点留在原处
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/hub.rs`
+- **根因** `BrowserHub::render` 后续重绘调用 `browser.read(cx)`，覆盖了 GPUI `current_window_by_entity[browser_id]`，导致 `open_hub` 的 `subscribe_in` 回调收到弹窗窗口而非主窗口，`close_overlay` 被延迟且激活和聚焦落到垂死的弹窗上。
+- **修复** `open_hub` 捕获主窗口句柄 `main_window = window.window_handle()`，改用 `cx.subscribe` 在先同步 `close_hub(cx)` 后通过 `main_window.update` 激活主窗口并派发所有 `HubAction` 与 `Dismissed` 焦点恢复。
+- **验证** `cargo test -p orbit-browser -- hub` 及全量静态门禁通过；提交 `1bc6ca7`。
+
+---
+
+<a id="bug-091"></a>
+## BUG-091　侧栏空间切换条会裁掉当前空间，滚动也无法找回选中标记
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/spaces.rs`、`app/src/browser.rs`
+- **根因** `#sidebar-space-switcher` 的圆点条使用 `.overflow_hidden()` 且无 `ScrollHandle`，默认 `224px` 侧栏宽度仅容下 6 个空间圆点，第 7 个及之后被裁切。
+- **修复** 在 `SpaceMotion` 新增 `space_switcher_scroll: ScrollHandle`，将空间圆点容器改为 `.overflow_x_scroll().track_scroll(...)` 并附左右溢出渐变提示，在切换和删除空间时调用 `scroll_to_item(self.current)`。
+- **验证** `space_switcher_scroll_overflow_and_index` 验证溢出判定与索引范围；提交 `258eaa6`。
+
+---
+
+<a id="bug-092"></a>
+## BUG-092　空间较多时标签右键菜单超出窗口，“关闭标签页”被裁掉
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/menus.rs`
+- **根因** `render_tab_menu` 将全部空间移动目标直接平铺进 `#tab-menu` 且无高度上限和滚动容器，10 个空间在 `720×480` 最小窗口高度下会把末尾“关闭标签页”挤出视口。
+- **修复** 按视口可用高度限制 `#tab-menu` 最大高度，将“移至空间”列表包入 `.id("tab-menu-move-list").min_h_0().overflow_y_scroll()`，顶部操作与底部关闭/取消固定项保持 `.flex_shrink_0()`。
+- **验证** `menus.rs` 单测覆盖 `720×480` 视口与 10+ 空间的普通/分屏/固定标签菜单高度约束；提交 `69ce653`。
+
+---
+
+<a id="bug-093"></a>
+## BUG-093　删除中间的空间再快速新建，会生成同名同色的移动目标
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/{spaces_overview,space_dialog,menus}.rs`
+- **根因** `create_quick_space` 与 `space_dialog_opening(false)` 仅按 `spaces.len() + 1` 生成默认名称和主题索引，删除中间空间后索引回退导致与末尾已有空间撞名撞色；`menus.rs` 仅显示色点与名称，同名时无法分辨。
+- **修复** 提取 `next_default_space_name` 与 `next_unused_space_theme` 避开现有名称和主题并在两处新建入口复用；同时在 `menus.rs` 移动目标中为重复名称附加可辨识后缀。
+- **验证** `spaces_overview.rs` 与 `menus.rs` 单测覆盖删中间再新建编号/配色去重与同名消歧；提交 `69ce653`。
+
+---
+
+<a id="bug-094"></a>
+## BUG-094　历史记录把内置页面的扩展 ID 当作站点名显示
+
+- **状态** `已修复` · P3 · 2026-12-17 · `app/src/extensions/history.js`、`app/src/extensions.rs`
+- **根因** `history.js` 直接用 `new URL(url).host` 渲染来源，对内置扩展页暴露 32 位扩展 ID，且未过滤 `host.html`、`probe.html` 等后台宿主页。
+- **修复** 在 `history.js` 按 `PAGES` 映射内置页展示为 `sedna://<name>` 并过滤后台宿主页与 `probe.html`，基于原始批次回推分页游标并保留原 `item.url` 供删除和去重；在 `extensions.rs` 增加 `history_builtin_page_map_matches_pages` 同步校验单测。
+- **验证** `cargo test -p orbit-browser -- extensions` 通过；提交 `1bc6ca7`。
+
+---
+
+<a id="bug-095"></a>
+## BUG-095　顶部标签栏溢出后，切到首尾或恢复标签不会滚到选中项
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/{top_tabs,tabs,spaces}.rs`、`app/src/browser.rs`
+- **根因** `"top-tab-strip-scroll"` 未绑定 `ScrollHandle`，激活、快捷键切页、恢复标签或切空间后不会将当前活动标签滚入视口。
+- **修复** 在 `BrowserWindow` 增加 `top_tabs_scroll: ScrollHandle` 与 `scroll_active_top_tab: Cell<bool>`，在 `activate` 与 `enter_space` 置位后于 `render_top_tab_strip` 通过 `top_tab_scroll_child_index` 精确计算含固定标签与分隔线后的子索引并单次调用 `scroll_to_item`，不阻断手动横滚。
+- **验证** `top_tab_scroll_child_index_accounts_for_pinned_and_dividers` 单测通过；提交 `258eaa6`。
+
+---
+
+<a id="bug-096"></a>
+## BUG-096　新标签页的自定义面板在最小窗口被横向裁掉，关闭按钮不可见
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/ntp.rs`
+- **根因** NTP 主栏和滚动区缺少 `.min_w_0()`，最小宽 `608px` 与 `272px` 抽屉并排超出 `720px` 最小窗口宽度并被外层 `overflow_hidden` 裁掉右侧关闭按钮。
+- **修复** 为主栏与滚动容器补 `.min_w_0()` / `.min_h_0()`，新增 `ntp_drawer_uses_overlay` 在窄视口下将自定义抽屉改为右侧覆盖层（`.occlude()`）并支持内部竖向滚动。
+- **验证** `cargo test -p orbit-browser -- ntp` 通过；提交 `444752a`。
+
+---
+
+<a id="bug-097"></a>
+## BUG-097　短窗口的新标签页字标被裁切，向上滚动也无法完整显示
+
+- **状态** `已修复` · P3 · 2026-12-17 · `app/src/browser/ntp.rs`
+- **根因** `ntp-scroll-body` 同时设置了 `.overflow_y_scroll()` 与 `.justify_center()`，内容超过 `480px` 窗口视口高度时顶部 Sedna 字标被压到负坐标，向上滚动无法找回。
+- **修复** 移除 `.justify_center()`，在滚动容器内改用上下 `flex_1().min_h(...)` 弹性占位包裹内容栈，空间充足时居中、溢出时从顶部 `16px` 正常起排。
+- **验证** `cargo test -p orbit-browser -- ntp` 通过；提交 `444752a`。
+
+---
+
+<a id="bug-098"></a>
+## BUG-098　使用 Bing 时可选中 Google 标志，实际仍显示 Sedna 且无说明
+
+- **状态** `已修复` · P3 · 2026-12-17 · `app/src/browser/ntp.rs`
+- **根因** 面板按保存的 `prefs.logo` 高亮且始终允许点击 Google 选项，而实际绘制按 `effective_ntp_logo` 回退到 Sedna，界面缺少可用状态与说明。
+- **修复** 新增 `ntp_logo_ui_state` 按实际生效标志高亮（保留磁盘偏好），非 Google 引擎时禁用 Google 标志按钮并展示明确说明文案。
+- **验证** `ntp.rs` 单测验证 Bing 与 Google 引擎下的 UI 状态与回退逻辑；提交 `444752a`。
+
+---
+
+<a id="bug-099"></a>
+## BUG-099　新标签页点“自定义”收起面板时会误打开下面的最近网页
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/ntp.rs`
+- **根因** 右下角绝对定位的“自定义”按钮缺少 `.occlude()`，抽屉展开导致主栏变窄后按钮正好盖在“继续浏览”历史行上，鼠标悬停与点击穿透到底层行触发跳转。
+- **修复** 为 `render_ntp_customize_pill` 增加 `.occlude()` 并确保事件阻止冒泡，隔绝底层命中。
+- **验证** `cargo test -p orbit-browser -- ntp` 通过；提交 `444752a`。
+
+---
+
+<a id="bug-100"></a>
+## BUG-100　默认设置下侧栏“筛选标签页与历史记录”找不到刚关闭的网页
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/sidebar.rs`
+- **根因** 默认开启 Agent（`agents=true`）时，`render_task_history_slot` 只在无任务且关闭 Agent 时才回退渲染 `render_recent_records`；筛选模式下即使无任务也直接返回 `None` 或仅显示任务，跳过了刚关闭标签与网页历史。
+- **修复** 筛选状态下（`!query.is_empty()`）无论 `agents_enabled` 开关如何，均合并展示匹配的 Agent 任务与匹配网页最近/历史记录（保持隐私隔离与 URL 去重），并扩大筛选时的历史/归档拉取上限。
+- **验证** `app/src/browser/sidebar.rs` 新增筛选合并、隐私隔离与去重单测；提交 `ec06d62`。
+
+---
+
+<a id="bug-101"></a>
+## BUG-101　切换空间后沿用上一空间的侧栏筛选词，当前标签没有可见项或空结果提示
+
+- **状态** `已修复` · P2 · 2026-12-17 · `app/src/browser/{spaces,sidebar}.rs`
+- **根因** 侧栏筛选状态保存在窗口级 `SidebarState`，`enter_space` 切空间时未清理筛选条件；且 `render_space_tabs` 在筛选无匹配标签时直接显示空白，缺少零结果提示与清除入口。
+- **修复** 在 `enter_space` 切换到另一空间时调用 `reset_sidebar_filter` 清空筛选并恢复合理焦点；在 `render_space_tabs` 零结果时渲染 `#sidebar-filter-empty` 提示与 `#sidebar-filter-empty-clear` 一键清除按钮。
+- **验证** `app/src/browser/sidebar.rs` 单测覆盖切空间清理与空结果判定；提交 `ec06d62`。
+
+---
+
+<a id="bug-102"></a>
+## BUG-102　侧栏筛选有文字时，语义按钮名为“关闭筛选”但点击只清空文字
+
+- **状态** `已修复` · P3 · 2026-12-17 · `app/src/browser/sidebar.rs`
+- **根因** `#sidebar-filter-clear` 点击逻辑按 `has_text` 区分清空文字与关闭筛选，但 `.aria_label` 始终硬编码为“关闭筛选”。
+- **修复** 提取 `sidebar_filter_clear_label(has_text)`，有文字时返回“清空筛选条件” / `Clear filter`，无文字时返回“关闭筛选” / `Close filter`。
+- **验证** `app/src/browser/sidebar.rs` 单测验证两种状态下的语义标签；提交 `ec06d62`。
+
+---
+
+<a id="bug-103"></a>
+## BUG-103　Pilot 等待超时后错用迟到的回复，已执行的操作报失败，窗口列表返回快照
+
+- **状态** `已修复` · P1 · 2026-12-17 · `crates/gpui-pilot/src/client.rs`
+- **根因** `SocketClient::call_with_timeout` 仅按行读取下一条响应，既未核对响应 `id`，也未在超时或残帧后作废连接；后续 `windows()` 或 `observe` 会误读前一次请求的迟到回复，且 `windows()` 未校验结果结构而透传快照字段。
+- **修复** 为 `SocketClient` 增加 `poisoned` 状态：在写失败、读超时、EOF、残帧、JSON 错或 `id` 不匹配时立即毒化连接并报 `disconnected`；`PilotSession` 置 `transport_failed`、作废旧 `frame`、跳过脏连接失败取证（保留 `trace`），并严格校验 `windows()` 与 `observe_until()` 返回结构。
+- **验证** `crates/gpui-pilot/src/client.rs` 新增 5 组 `UnixListener` mock 单测并通过 `cargo test -p gpui-pilot`（19 unit + 9 integration）；提交 `6e8bbf6`。后续 `669e3e0` 将回归场景迁到 `client/wire.rs` 和 `tests/wire_faults.rs`，断开时直接丢弃连接。真实隔离实例 `20261217-144358-907051` 第 43–50 步三次强制超时后分别获取窗口列表，均无快照串入。
+
+---
+
+<a id="bug-104"></a>
+## BUG-104　Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置
+
+- **状态** `已修复` · P2 · 2026-12-17 · `crates/gpui-cef/src/platform/cef/{mod,page}.rs`
+- **根因** 上游 CEF 158（Chromium 8127）`CefBrowserHost::Find` 传给 `StartFinding` 的 `scroll_to_match` 为 `false`，且 `Webview::find` 总是传 `find_next=1`、`on_find_result` 忽略了 `selection_rect`，导致仅更新匹配数/序号而页面停在 `scrollY = 0`。
+- **修复** 在 `PageState` 追踪 `last_find_query` 与 `last_find_scrolled`，区分首次查找与步进；在 `on_find_result` 对有效屏外最终命中通过 `find_scroll_into_view_js`（按缩放换算视口 DIP 矩形，优先 `window.scrollBy` 并兼容 SPA 内部滚动容器）将命中项居中滚入视口并标记重绘。
+- **验证** `cargo test -p gpui-cef` 204 项单测通过（覆盖首次/步进、`should_scroll_find_match` 去重、视口内不滚动、屏外居中与缩放计算）；提交 `5b6e330`。
+- **实机复验** `20261217-144137-774873` 第 12–17 步，选中第 1 和第 3 处后截图确认高亮在视口内。首次输入尚无活动匹配的情况单独见 [BUG-106](#bug-106)。
+
+---
+
+<a id="bug-105"></a>
+## BUG-105　Pilot 把整数坐标与等值的小数坐标判为不同
+
+- **状态** `已修复` · P2 · 2026-12-17 · `crates/gpui-pilot/src/protocol.rs`
+- **根因** `8396e74:crates/gpui-pilot/src/protocol.rs:287` 按 JSON 存储类型比较几何值。窗口实际为 `[0.0,0.0,800.0,560.0]`，目标 `[0,0,800,560]` 在相同尺寸下仍超时。见 `20261217-143740-751292` 第 54–55 步和 `055.png`。
+- **修复** `equal_value` 只在整数可安全表示时跨数值类型比较，保留子像素差异和大整数标识的精度。提交 `669e3e0`。
+- **验证** `geometry_accepts_integral_coordinates_but_preserves_subpixels_and_large_ids`、三种布局与渲染配置的 `just ui-review --check`，以及 `20261217-144358-907051` 第 35–36 步真实分屏窗口。
+
+---
+
+<a id="bug-106"></a>
+## BUG-106　首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处
+
+- **状态** `已修复` · P2 · 2026-12-17 · `crates/gpui-cef/src/platform/cef/{mod,page}.rs`
+- **根因** `5b6e330` 将 `Webview::find` 的第 4 个参数 `find_next` 在新词首次查找时设为 `0`（`false`）。在 CEF 158（Chromium 8127）中该参数对应 `FindTabHelper::StartFinding(..., find_match = findNext)`，传 `0` 仅统计匹配总数而不激活任何命中项，导致首次查找返回 `0/N` 且跳过 `on_find_result` 的屏外居中滚动。
+- **修复** `Webview::find` 始终向 `host.find` 传入 `1`（`find_match = true`），同时继续通过 `PageState::begin_find` 重置 `last_find_scrolled` 以便每次新词查找与步进都能触发首处激活与屏外滚动。
+- **验证** `cargo test -p gpui-cef`（205 unit + 1 doc-test 全过）、`just ui-review --check`（49/49 assertions）以及真实 OSR 实例 5 场景实机验证通过：首搜 `"Kansai International Airport"` 直接 `3/1` 并滚动到 `scrollY=3028.0`；`Enter` 步进 `3/2`（`scrollY=8046.0`）；`Shift+Enter` 回退 `3/1`（`scrollY=3028.0`）；换词 `"Osaka Castle"` 直接 `2/1`（`scrollY=4337.0`）；无匹配词返回 `0/0`。

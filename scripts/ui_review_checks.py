@@ -3,7 +3,7 @@
 from agent_harness_pkg import CliError, HarnessError
 
 
-def check(ui, pages, args):
+def check(ui, pages, args, cli):
     def step(op, **params):
         result = ui.request({"op": op, **params})
         if not result["ok"]:
@@ -16,17 +16,23 @@ def check(ui, pages, args):
             raise HarnessError(f"Expected one {selector}, found {len(found)}")
         return found[0]
 
+    def raw_guard(control):
+        frame = cli.call("dev_verify_ui", {"op": "observe", "capture": False})
+        raw = next(node for node in frame["nodes"] if node["id"] == control)
+        return {"surface": frame["surface"], "token": raw["token"]}
+
     def stale_guard(guard):
         # Exercise the application-side guard even if the client is bypassed.
         try:
-            ui.client.call("dev_verify_ui", {"op": "click", "guard": guard})
+            cli.call("dev_verify_ui", {"op": "click", "guard": guard})
         except CliError as exc:
             if exc.code == "stale_ref":
                 return
             raise
         raise HarnessError("Browser accepted a stale guard")
 
-    step("screenshot")
+    first = step("screenshot")
+    step("snapshot", since=first["revision"], timeout=0.25)
     step("expect", focus="page", state={"tab_layout": args.layout, "active_tab_url": pages[1]})
     if args.same_title:
         step("expect", target={"role": "Tab", "name": "Orbit Basic Fixture"}, count=2)
@@ -37,9 +43,8 @@ def check(ui, pages, args):
     step("click", target=inactive)
     step("expect", state={"active_tab_url": pages[1]})
 
-    address = next(n for n in ui.frame["nodes"] if n["id"] == "address")
-    old = {"surface": ui.frame["surface"], "token": address["token"]}
-    step("click", target={"id": "address"})
+    old = raw_guard("address")
+    step("click", target={"id": "address"}, expect={"layer": "command_bar"})
     step("wait_for", target={"role": "TextInput"}, state="focused")
     step("expect", layer="command_bar", target={"role": "TextInput", "focused": True})
     stale_guard(old)
@@ -51,6 +56,15 @@ def check(ui, pages, args):
     step("expect", layer="browser", focus="page", state={"active_tab_url": pages[1]})
 
     if args.layout == "sidebar":
+        step("click", target=inactive, expect={"state": {"active_tab_url": pages[0]}})
+        step("click", target={"id": "sidebar-filter-toggle"})
+        step("type", text="Orbit")
+        clear = {"id": "sidebar-filter-clear"}
+        step("press", key="enter", expect={"target": clear, "count": 1})
+        step("click", target={**clear, "name": "清空筛选条件" if args.language == "zh-CN" else "Clear filter"},
+             expect={"target": {**clear, "name": "关闭筛选" if args.language == "zh-CN" else "Close filter"}})
+        step("type", text="?twin" if args.same_title else "/page2")
+        step("press", key="enter", expect={"target": clear, "count": 0, "state": {"active_tab_url": pages[1]}})
         step("click", target={"id": "sidebar"})
         step("expect", state={"sidebar_visible": False})
         step("click", target={"id": "toolbar-sidebar-toggle"})
@@ -65,8 +79,7 @@ def check(ui, pages, args):
     step("expect", target=close, count=1)
     step("screenshot")
     button = one(**close)
-    raw = next(n for n in ui.frame["nodes"] if n["id"] == button["id"])
-    guard = {"surface": ui.frame["surface"], "token": raw["token"]}
+    guard = raw_guard(button["id"])
     step("click", target=button["ref"])
     stale_guard(guard)
     step("expect", state={"active_tab_url": pages[1], "tab_count": 1})
@@ -85,10 +98,21 @@ def check(ui, pages, args):
     step("screenshot")
     step("press", key="ctrl-shift-s")
     step("expect", state={"split_pane_count": 0})
-    before = ui.frame["state"]["active_tab_url"]
+    before = step("snapshot")["state"]["active_tab_url"]
     step("resize", width=800, height=560)
     step("expect", target={"role": "Window", "bounds": [0, 0, 800, 560]})
-    for name in ("Work", "Personal"):
+    step("click", target={"id": "spaces-overview-button"})
+    work = {"within": {"id": "spaces-overview-root"}, "name": "Work", "focused": True}
+    step("press", key="right", expect={"target": work})
+    step("press", key="escape", expect={"state": {"active_space_name": "Personal", "spaces_overview": False}})
+    if args.layout == "sidebar":
+        step("click", target={"id": "sidebar-filter-toggle"})
+        step("type", text="no-results")
+    step("click", target={"id": "spaces-overview-button"})
+    step("press", key="right", expect={"target": work})
+    step("press", key="enter", expect={"state": {"active_space_name": "Work", "spaces_overview": False},
+                                      "target": {"id": "sidebar-filter-clear"}, "count": 0})
+    for name in ("Personal", "Work", "Personal"):
         step("click", target={"id": "spaces-overview-button"})
         step("expect", state={"spaces_overview": True})
         step("click", target={"within": {"id": "spaces-overview-root"}, "name": name})
@@ -118,7 +142,7 @@ def check(ui, pages, args):
     step("expect", state={"tab_count": 2, "active_tab_url": before})
 
     # FindBar Enter regression guard (BUG-073): open find bar, type, press Enter, dismiss with Escape.
-    step("press", key="cmd-f")
+    step("press", key="cmd-f", expect={"state": {"find_open": True}})
     step("wait_for", target={"role": "TextInput"}, state="focused")
     step("type", text="Orbit")
     step("press", key="enter")

@@ -471,6 +471,7 @@ impl BrowserWindow {
         if !self.profile_ready_for(id, window, cx) {
             return;
         }
+        self.scroll_active_top_tab.set(true);
         // Whatever was asked for last is what shows.
         self.waiting_for_profile = None;
         let prev_shown = if self.active != Some(id) && !self.tabs_together(self.active, id) {

@@ -2,12 +2,12 @@
 //! with miniature workspace thumbnails, quick switching, deletion, and
 //! one-click space creation.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use gpui::{
     div, prelude::*, px, relative, rgba, Animation, AnimationExt, AnyElement, App, BoxShadow,
-    Context, ElementId, FontWeight, ImageSource, MouseButton, ObjectFit, Role, SharedString,
-    Window,
+    Context, ElementId, FocusHandle, FontWeight, ImageSource, KeyDownEvent, Keystroke, MouseButton,
+    ObjectFit, Role, ScrollHandle, SharedString, Window,
 };
 use serde_json::{json, Value};
 
@@ -79,6 +79,77 @@ fn overview_display_order_by_tiers(tiers: impl IntoIterator<Item = u8>) -> Vec<u
 
 fn overview_display_order(spaces: &[Space]) -> Vec<usize> {
     overview_display_order_by_tiers(spaces.iter().map(overview_space_tier))
+}
+
+/// Picks `"<prefix> N"` starting from `existing_names.len() + 1` and skipping
+/// any name already in use (after trimming).
+pub(super) fn next_default_space_name<I, S>(existing_names: I, prefix: &str) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let existing: Vec<String> = existing_names
+        .into_iter()
+        .map(|s| s.as_ref().trim().to_string())
+        .collect();
+    let mut n = existing.len() + 1;
+    loop {
+        let candidate = format!("{prefix} {n}");
+        if !existing.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Picks the first preset theme starting at `start_idx` not already used by
+/// `existing_themes`, falling back to `start_idx % presets.len()` when all
+/// presets are taken.
+pub(super) fn next_unused_space_theme<'a>(
+    existing_themes: impl IntoIterator<Item = &'a SpaceTheme>,
+    start_idx: usize,
+) -> SpaceTheme {
+    let presets = crate::style::theme_presets();
+    if presets.is_empty() {
+        return crate::style::theme_preset(start_idx);
+    }
+    let existing: Vec<&SpaceTheme> = existing_themes.into_iter().collect();
+    for offset in 0..presets.len() {
+        let idx = (start_idx + offset) % presets.len();
+        if !existing.iter().any(|theme| *theme == &presets[idx]) {
+            return presets[idx].clone();
+        }
+    }
+    presets[start_idx % presets.len()].clone()
+}
+
+/// Focus follows a Space even if an agent attention change reorders the grid.
+#[derive(Default)]
+pub(super) struct OverviewNavigation {
+    cards: HashMap<u64, FocusHandle>,
+    scroll: ScrollHandle,
+}
+
+/// Arrows move among existing Spaces only. Tab still reaches the separate
+/// delete, close and create controls, and GPUI activates focused buttons on Enter.
+fn overview_arrow_target(
+    key: &Keystroke,
+    position: usize,
+    count: usize,
+    cols: usize,
+) -> Option<usize> {
+    if key.modifiers.modified() || position >= count {
+        return None;
+    }
+    let target = match key.key.as_str() {
+        "left" => position.saturating_sub(1),
+        "right" => (position + 1).min(count - 1),
+        "up" if position >= cols => position - cols,
+        "down" if position / cols < (count - 1) / cols => (position + cols).min(count - 1),
+        "up" | "down" => position,
+        _ => return None,
+    };
+    Some(target)
 }
 
 impl BrowserWindow {
@@ -210,7 +281,19 @@ impl BrowserWindow {
         }
         self.hide_all_split_webviews(cx);
         self.sync_agent_island(window, cx);
-        window.focus(&self.root_focus, cx);
+        let current = cx.focus_handle().tab_stop(true);
+        window.focus(&current, cx);
+        self.overview_nav.cards.insert(self.space().id, current);
+        let layout =
+            compute_overview_layout(f32::from(window.viewport_size().width), self.spaces.len());
+        if let Some(position) = overview_display_order(&self.spaces)
+            .iter()
+            .position(|&i| i == self.current)
+        {
+            self.overview_nav
+                .scroll
+                .scroll_to_item(position / layout.cols);
+        }
         cx.notify();
     }
 
@@ -222,6 +305,7 @@ impl BrowserWindow {
             return;
         }
         self.spaces_overview = false;
+        self.overview_nav = OverviewNavigation::default();
         self.clear_space_previews_in_memory(cx);
         if self.active.is_none() {
             let next = self
@@ -245,16 +329,12 @@ impl BrowserWindow {
 
     pub(super) fn create_quick_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_idx = self.spaces.len();
-        let presets_len = crate::style::theme_presets().len().max(1);
-        let space = Space::new(
-            crate::prefs::new_space_id(),
-            crate::i18n::tf(
-                || format!("空间 {}", new_idx + 1),
-                || format!("Space {}", new_idx + 1),
-            ),
-            "",
-            crate::style::theme_preset(new_idx % presets_len),
+        let name = next_default_space_name(
+            self.spaces.iter().map(|s| s.name.as_str()),
+            crate::i18n::t("空间", "Space"),
         );
+        let theme = next_unused_space_theme(self.spaces.iter().map(|s| &s.theme), new_idx);
+        let space = Space::new(crate::prefs::new_space_id(), name, "", theme);
         self.spaces.push(space);
         self.save_spaces(cx);
         self.close_spaces_overview(window, cx);
@@ -263,7 +343,7 @@ impl BrowserWindow {
     }
 
     pub(super) fn render_spaces_overview(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -326,10 +406,17 @@ impl BrowserWindow {
             );
 
         let persisted_count = self.spaces.iter().filter(|s| s.should_persist()).count();
+        let mut focus_order = Vec::with_capacity(count);
         let mut items: Vec<AnyElement> = overview_display_order(&self.spaces)
             .into_iter()
             .map(|index| {
                 let space = &self.spaces[index];
+                let focus = self
+                    .overview_nav
+                    .cards
+                    .entry(space.id)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                focus_order.push(focus.clone());
                 let deletable = !space.should_persist() || persisted_count > 1;
                 self.render_space_card(index, space, layout.card_w, layout.card_h, deletable, cx)
             })
@@ -363,29 +450,41 @@ impl BrowserWindow {
             .overflow_y_scroll()
             .px(px(OVERVIEW_H_PAD))
             .py(px(16.))
-            .child(
+            .track_scroll(&self.overview_nav.scroll)
+            .gap(px(OVERVIEW_GAP))
+            .children(rows.into_iter().map(|row| {
                 div()
                     .w(px(grid_w))
                     .flex_shrink_0()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_start()
                     .gap(px(OVERVIEW_GAP))
-                    .children(rows.into_iter().map(|row| {
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(OVERVIEW_GAP))
-                            .children(row)
-                    })),
-            );
+                    .children(row)
+            }));
 
         div()
             .id("spaces-overview-root")
             .role(Role::Group)
             .aria_label(t("空间概览", "Spaces Overview"))
             .tab_group()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let Some(position) = focus_order.iter().position(|card| card.is_focused(window))
+                else {
+                    return;
+                };
+                if let Some(next) = overview_arrow_target(
+                    &event.keystroke,
+                    position,
+                    focus_order.len(),
+                    layout.cols,
+                ) {
+                    window.focus(&focus_order[next], cx);
+                    this.overview_nav.scroll.scroll_to_item(next / layout.cols);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -450,12 +549,8 @@ impl BrowserWindow {
             .role(Role::Button)
             .aria_label(label)
             .aria_selected(is_current)
-            .tab_index(0)
-            .focus(|style| {
-                style
-                    .border_2()
-                    .border_color(rgba(crate::style::ring_active()))
-            })
+            .track_focus(&self.overview_nav.cards[&space.id])
+            .focus(|style| style.shadow(focus_ring()))
             .relative()
             .w(px(card_w))
             .h(px(card_h))
@@ -1194,6 +1289,24 @@ mod tests {
     }
 
     #[test]
+    fn overview_arrows_follow_grid_and_skip_the_create_button() {
+        let target =
+            |key, pos, cols| overview_arrow_target(&Keystroke::parse(key).unwrap(), pos, 5, cols);
+        assert_eq!(target("right", 0, 3), Some(1));
+        assert_eq!(target("left", 1, 3), Some(0));
+        assert_eq!(target("down", 0, 3), Some(3));
+        assert_eq!(target("down", 2, 3), Some(4));
+        assert_eq!(target("up", 4, 3), Some(1));
+        assert_eq!(target("up", 2, 3), Some(2));
+        assert_eq!(target("right", 4, 3), Some(4));
+        assert_eq!(target("down", 4, 3), Some(4));
+        assert_eq!(target("down", 2, 1), Some(3));
+        for key in ["cmd-right", "shift-down", "tab", "escape", "enter"] {
+            assert_eq!(target(key, 1, 3), None);
+        }
+    }
+
+    #[test]
     fn overview_display_order_preserves_user_space_indices() {
         assert_eq!(overview_display_order(&[]), Vec::<usize>::new());
         let spaces = vec![
@@ -1226,5 +1339,31 @@ mod tests {
         crate::i18n::with_language(crate::i18n::UiLanguage::ZhCn, || {
             assert_eq!(step_count_label(3, None).as_deref(), Some("3 步"));
         });
+    }
+
+    #[test]
+    fn deleting_middle_space_avoids_duplicate_name_and_theme_on_next_create() {
+        let mut spaces = vec![
+            Space::new(1, "Space 1", "", theme_preset(0)),
+            Space::new(2, "Space 2", "", theme_preset(1)),
+            Space::new(3, "Space 3", "", theme_preset(2)),
+        ];
+        for id in [4u64, 5u64] {
+            let idx = spaces.len();
+            let name = next_default_space_name(spaces.iter().map(|s| s.name.as_str()), "Space");
+            let theme = next_unused_space_theme(spaces.iter().map(|s| &s.theme), idx);
+            spaces.push(Space::new(id, name, "", theme));
+        }
+        assert_eq!(spaces[3].name, "Space 4");
+        assert_eq!(spaces[4].name, "Space 5");
+
+        // Delete Space 4, leaving Space 5 behind.
+        spaces.remove(3);
+        let idx = spaces.len();
+        let next_name = next_default_space_name(spaces.iter().map(|s| s.name.as_str()), "Space");
+        let next_theme = next_unused_space_theme(spaces.iter().map(|s| &s.theme), idx);
+
+        assert_eq!(next_name, "Space 6");
+        assert!(spaces.iter().all(|s| s.theme != next_theme));
     }
 }

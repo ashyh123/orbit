@@ -447,11 +447,14 @@ impl BrowserWindow {
             .show_resume
             .then(|| self.render_ntp_resume_card(&recent_history, card, cx));
         let customize_pill = self.render_ntp_customize_pill(tab_id, card, cx);
+        let available_width =
+            (f32::from(window.viewport_size().width) - self.sidebar.visible_sidebar_width).max(0.0);
+        let drawer_overlay = ntp_drawer_uses_overlay(available_width);
         let customize_drawer = self
             .ntp
             .draft(tab_id)
             .is_some_and(|draft| draft.customize_open)
-            .then(|| self.render_ntp_customize_drawer(tab_id, card, cx));
+            .then(|| self.render_ntp_customize_drawer(tab_id, card, drawer_overlay, cx));
         let modal = self
             .ntp
             .draft(tab_id)
@@ -469,6 +472,7 @@ impl BrowserWindow {
                 div()
                     .relative()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .flex()
                     .flex_col()
@@ -480,20 +484,28 @@ impl BrowserWindow {
                                 format!("ntp-scroll-body-{id_suffix}").into(),
                             ))
                             .flex_1()
+                            .min_w_0()
+                            .min_h_0()
                             .w_full()
                             .overflow_y_scroll()
-                            .px(px(24.))
-                            .pt(px(16.))
-                            .pb(px(80.))
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(20.))
-                            .child(wordmark)
-                            .child(realbox)
-                            .children(shortcuts_grid)
-                            .children(resume_card),
+                            .child(div().flex_1().min_h(px(16.)))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(24.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(20.))
+                                    .child(wordmark)
+                                    .child(realbox)
+                                    .children(shortcuts_grid)
+                                    .children(resume_card),
+                            )
+                            .child(div().flex_1().min_h(px(80.))),
                     )
                     .child(customize_pill),
             )
@@ -1187,6 +1199,7 @@ impl BrowserWindow {
                 format!("ntp-customize-pill-{}", tab_id.id_suffix()).into(),
             ))
             .role(Role::Button)
+            .occlude()
             .absolute()
             .bottom(px(20.))
             .right(px(20.))
@@ -1207,7 +1220,12 @@ impl BrowserWindow {
             .gap(px(6.))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(colors().glass_hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
                 let draft = this.ntp.ensure_draft(tab_id, cx);
                 draft.customize_open = !draft.customize_open;
                 cx.notify();
@@ -1227,11 +1245,13 @@ impl BrowserWindow {
         &self,
         tab_id: NtpDraftKey,
         card_bg: u32,
+        overlay: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let prefs = self.ntp_prefs(cx);
         let current_theme = prefs.theme;
-        let current_logo = prefs.logo;
+        let engine = crate::settings::current().engine();
+        let (effective_logo, google_available) = ntp_logo_ui_state(prefs.logo, &engine.name);
 
         let toggle_row = |id: &'static str, label: &'static str, enabled: bool| {
             div()
@@ -1273,7 +1293,18 @@ impl BrowserWindow {
             ))
             .w(px(DRAWER_WIDTH))
             .h_full()
+            .min_h_0()
             .flex_shrink_0()
+            .overflow_y_scroll()
+            .when(overlay, |d| {
+                d.absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(DRAWER_WIDTH))
+                    .max_w_full()
+                    .occlude()
+            })
             .bg(rgba(card_bg))
             .border_l_1()
             .border_color(rgba(colors().stroke))
@@ -1380,7 +1411,8 @@ impl BrowserWindow {
                             ]
                             .into_iter()
                             .map(|(id, label, logo)| {
-                                let active = current_logo == logo;
+                                let active = effective_logo == logo;
+                                let enabled = logo != NtpLogo::Google || google_available;
                                 div()
                                     .id(id)
                                     .role(Role::Button)
@@ -1401,16 +1433,41 @@ impl BrowserWindow {
                                     .text_center()
                                     .text_xs()
                                     .text_color(rgba(colors().text))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.update_ntp_prefs(cx, |prefs| {
-                                            prefs.logo = logo;
-                                        });
-                                    }))
+                                    .when(!enabled, |d| d.opacity(0.45))
+                                    .when(enabled, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.update_ntp_prefs(cx, |prefs| {
+                                                    prefs.logo = logo;
+                                                });
+                                            },
+                                        ))
+                                    })
                                     .child(label)
                             }),
                         ),
-                    ),
+                    )
+                    .when(!google_available, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(colors().text_dim))
+                                .child(tf(
+                                    || {
+                                        format!(
+                                            "Google 标志仅在使用 Google 搜索时生效（当前使用 {}，显示 Sedna）",
+                                            engine.name
+                                        )
+                                    },
+                                    || {
+                                        format!(
+                                            "Google logo applies only with Google search (using {}, showing Sedna)",
+                                            engine.name
+                                        )
+                                    },
+                                )),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1676,12 +1733,23 @@ fn top_sites_from_history(entries: &[HistoryEntry]) -> Vec<TopSite> {
         .collect()
 }
 
+fn ntp_drawer_uses_overlay(viewport_width: f32) -> bool {
+    viewport_width < REALBOX_WIDTH + DRAWER_WIDTH + 48.0
+}
+
 fn effective_ntp_logo(logo: NtpLogo, engine_name: &str) -> NtpLogo {
     match logo {
         NtpLogo::Sedna => NtpLogo::Sedna,
         NtpLogo::Google if engine_name.eq_ignore_ascii_case("google") => NtpLogo::Google,
         NtpLogo::Google => NtpLogo::Sedna,
     }
+}
+
+fn ntp_logo_ui_state(prefs_logo: NtpLogo, engine_name: &str) -> (NtpLogo, bool) {
+    (
+        effective_ntp_logo(prefs_logo, engine_name),
+        engine_name.eq_ignore_ascii_case("google"),
+    )
 }
 
 fn render_ntp_wordmark(logo: NtpLogo, engine_name: &str, dark: bool) -> AnyElement {
@@ -1987,6 +2055,38 @@ mod tests {
         assert_eq!(effective_ntp_logo(NtpLogo::Google, "Bing"), NtpLogo::Sedna);
         assert_eq!(effective_ntp_logo(NtpLogo::Sedna, "Google"), NtpLogo::Sedna);
         assert_eq!(effective_ntp_logo(NtpLogo::Sedna, "Bing"), NtpLogo::Sedna);
+    }
+
+    #[test]
+    fn ntp_drawer_uses_overlay_when_available_width_is_narrow() {
+        assert!(ntp_drawer_uses_overlay(720.0));
+        assert!(ntp_drawer_uses_overlay(879.0));
+        assert!(!ntp_drawer_uses_overlay(880.0));
+        assert!(!ntp_drawer_uses_overlay(1200.0));
+    }
+
+    #[test]
+    fn ntp_logo_ui_state_reflects_effective_logo_and_google_availability() {
+        assert_eq!(
+            ntp_logo_ui_state(NtpLogo::Google, "Google"),
+            (NtpLogo::Google, true)
+        );
+        assert_eq!(
+            ntp_logo_ui_state(NtpLogo::Google, "google"),
+            (NtpLogo::Google, true)
+        );
+        assert_eq!(
+            ntp_logo_ui_state(NtpLogo::Google, "Bing"),
+            (NtpLogo::Sedna, false)
+        );
+        assert_eq!(
+            ntp_logo_ui_state(NtpLogo::Sedna, "Google"),
+            (NtpLogo::Sedna, true)
+        );
+        assert_eq!(
+            ntp_logo_ui_state(NtpLogo::Sedna, "Bing"),
+            (NtpLogo::Sedna, false)
+        );
     }
 }
 

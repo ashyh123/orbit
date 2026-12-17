@@ -1164,6 +1164,12 @@ impl Webview {
         self.shared.bounds()
     }
 
+    /// Last scroll offset reported by CEF for this document. Native views
+    /// and off-screen views awaiting their first scroll report return None.
+    pub fn scroll_offset(&self) -> Option<(f64, f64)> {
+        self.shared.scroll_offset()
+    }
+
     /// Whether `popup` is still there to adopt. `adopt` builds a webview from
     /// inside `cx.new`, which has no way of coming back empty handed.
     pub fn can_adopt(popup: crate::PopupId) -> bool {
@@ -1489,10 +1495,13 @@ impl Webview {
     /// step through matches.
     pub fn find(&self, text: &str, forward: bool) {
         let Some(host) = self.host() else { return };
+        self.page.invalidate_find_update();
         if text.is_empty() {
+            self.page.clear_find_result();
             host.stop_finding(1);
             return;
         }
+        let _ = self.page.begin_find(text);
         host.find(Some(&text.into()), forward as _, 0, 1);
     }
 
@@ -1592,6 +1601,11 @@ impl Webview {
     /// observers as this changes.
     pub fn find_result(&self) -> crate::FindResult {
         self.page.find_result()
+    }
+
+    /// Latest CEF notification since the last find request or document change.
+    pub fn find_update(&self) -> Option<crate::FindUpdate> {
+        self.page.find_update()
     }
 
     /// Asks the page to close, running its `beforeunload` first, which can

@@ -27,6 +27,17 @@ pub struct WindowInfo {
 pub trait UiReviewHost: Send + Sync + 'static {
     fn surface(&self, cx: &gpui::App) -> Result<HostSurface, PilotError>;
 
+    /// Name reported for the main surface when no overlay receives input.
+    fn primary_layer(&self) -> &'static str {
+        "primary"
+    }
+
+    /// State identifying the view receiving an action. Hosts with frequently
+    /// changing telemetry should return only the stable identity fields.
+    fn guard_context(&self, state: &Value) -> Value {
+        state.clone()
+    }
+
     fn list_windows(&self, cx: &gpui::App) -> Vec<WindowInfo> {
         let Ok(surface) = self.surface(cx) else {
             return Vec::new();

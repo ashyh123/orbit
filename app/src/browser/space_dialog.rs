@@ -2140,18 +2140,20 @@ impl BrowserWindow {
             .find(|icon| self.spaces.iter().all(|space| space.icon != **icon))
             .copied()
             .unwrap_or_default();
-        let name = crate::i18n::tf(
-            || format!("空间 {}", self.spaces.len() + 1),
-            || format!("Space {}", self.spaces.len() + 1),
+        let name = super::spaces_overview::next_default_space_name(
+            self.spaces.iter().map(|s| s.name.as_str()),
+            crate::i18n::t("空间", "Space"),
+        );
+        let theme = super::spaces_overview::next_unused_space_theme(
+            self.spaces.iter().map(|s| &s.theme),
+            self.spaces.len(),
         );
         Opening {
             mode: Mode::New,
             draft: Draft {
                 name: name.clone(),
                 icon: icon.to_string(),
-                // The plain one to begin with: a color is something to
-                // choose, not something to find already chosen.
-                theme: theme_presets().remove(0),
+                theme,
                 profile: Profile::Main,
             },
             unnamed: name,

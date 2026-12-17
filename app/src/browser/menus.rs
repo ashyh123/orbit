@@ -12,9 +12,94 @@ pub(super) struct MenuAndEditState {
     /// The folder being renamed, and its name so far.
     pub(super) folder_edit: Option<(u64, Entity<TextInput>)>,
     pub(super) folder_edit_focus: FocusHandle,
-    /// The tab being renamed, and its name so far.
-    pub(super) tab_edit: Option<(u64, Entity<TextInput>)>,
+    /// The tab being renamed, its input, and its initial text.
+    pub(super) tab_edit: Option<(u64, Entity<TextInput>, String)>,
     pub(super) tab_edit_focus: FocusHandle,
+}
+
+const TAB_MENU_MARGIN: f32 = 16.;
+const TAB_MENU_MIN_HEIGHT: f32 = 120.;
+#[cfg(test)]
+const TAB_MENU_ITEM_HEIGHT: f32 = 30.;
+#[cfg(test)]
+const TAB_MENU_SEPARATOR_HEIGHT: f32 = 9.;
+#[cfg(test)]
+const TAB_MENU_MOVE_HEADER_HEIGHT: f32 = 24.;
+#[cfg(test)]
+const TAB_MENU_CHROME_HEIGHT: f32 = 10.;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TabMenuLayout {
+    max_height: f32,
+    fixed_height: f32,
+    move_list_height: f32,
+    total_height: f32,
+    scrolls_move_list: bool,
+    bottom_item_visible: bool,
+}
+
+fn tab_menu_max_height(viewport_height: f32) -> f32 {
+    (viewport_height - TAB_MENU_MARGIN).max(TAB_MENU_MIN_HEIGHT)
+}
+
+#[cfg(test)]
+fn compute_tab_menu_layout(
+    viewport_height: f32,
+    top_action_count: usize,
+    move_target_count: usize,
+) -> TabMenuLayout {
+    let max_height = tab_menu_max_height(viewport_height);
+    let top_actions_h = top_action_count as f32 * TAB_MENU_ITEM_HEIGHT;
+    let move_chrome_h = if move_target_count > 0 {
+        TAB_MENU_SEPARATOR_HEIGHT + TAB_MENU_MOVE_HEADER_HEIGHT
+    } else {
+        0.
+    };
+    let bottom_h = TAB_MENU_SEPARATOR_HEIGHT + TAB_MENU_ITEM_HEIGHT;
+    let fixed_height = TAB_MENU_CHROME_HEIGHT + top_actions_h + move_chrome_h + bottom_h;
+    let natural_move_h = move_target_count as f32 * TAB_MENU_ITEM_HEIGHT;
+    let available_move_h = (max_height - fixed_height).max(0.);
+    let move_list_height = natural_move_h.min(available_move_h);
+    let total_height = (fixed_height + move_list_height).min(max_height);
+    TabMenuLayout {
+        max_height,
+        fixed_height,
+        move_list_height,
+        total_height,
+        scrolls_move_list: natural_move_h > available_move_h,
+        bottom_item_visible: fixed_height <= max_height,
+    }
+}
+
+fn disambiguated_move_targets<'a>(
+    spaces: impl IntoIterator<Item = (usize, &'a str, u32)>,
+    current: usize,
+) -> Vec<(usize, String, u32)> {
+    let candidates: Vec<(usize, &str, u32)> = spaces
+        .into_iter()
+        .filter(|(idx, _, _)| *idx != current)
+        .collect();
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for (_, name, _) in &candidates {
+        *counts.entry(name.trim()).or_default() += 1;
+    }
+    candidates
+        .into_iter()
+        .map(|(idx, name, accent)| {
+            let trimmed = name.trim();
+            let display = if counts.get(trimmed).copied().unwrap_or(0) > 1 {
+                if trimmed.is_empty() {
+                    format!("#{}", idx + 1)
+                } else {
+                    format!("{trimmed} ({})", idx + 1)
+                }
+            } else {
+                name.to_string()
+            };
+            (idx, display, accent)
+        })
+        .collect()
 }
 
 /// A row in a right-click menu. `danger` turns it red under the pointer; gpui
@@ -30,6 +115,7 @@ pub(super) fn menu_item(
         .role(Role::MenuItem)
         .aria_label(label)
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap(px(10.))
         .h(px(30.))
@@ -131,22 +217,28 @@ impl BrowserWindow {
         };
         let move_targets: Vec<(usize, String, u32)> = if !self.is_private() && self.spaces.len() > 1
         {
-            self.spaces
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| *idx != self.current)
-                .map(|(idx, space)| (idx, space.name.clone(), space.theme.accent()))
-                .collect()
+            disambiguated_move_targets(
+                self.spaces
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, space)| (idx, space.name.as_str(), space.theme.accent())),
+                self.current,
+            )
         } else {
             Vec::new()
         };
         let (remove_label, remove_danger) = pinned_remove_label(favorite, pinned);
+        let max_height = px(tab_menu_max_height(f32::from(
+            window.viewport_size().height,
+        )));
         let menu = menu_surface()
             .id("tab-menu")
             .role(Role::Menu)
             .track_focus(&self.menus.tab_menu_focus)
             .occlude()
             .w(px(TAB_MENU_WIDTH))
+            .max_h(max_height)
+            .overflow_hidden()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     this.dismiss_context_menus();
@@ -282,60 +374,79 @@ impl BrowserWindow {
                 menu.child(menu_separator())
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(10.))
                             .py(px(4.))
                             .text_xs()
                             .text_color(rgba(colors().text_faint))
                             .child(t("移至空间", "Move to Space")),
                     )
-                    .children(move_targets.into_iter().map(|(target_idx, name, accent)| {
+                    .child(
                         div()
-                            .id(ElementId::NamedInteger(
-                                "tab-menu-move-space".into(),
-                                target_idx as u64,
-                            ))
-                            .role(Role::MenuItem)
-                            .aria_label(SharedString::from(tf(
-                                || format!("移至 {name}"),
-                                || format!("Move to {name}"),
-                            )))
+                            .id("tab-menu-move-list")
                             .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .h(px(30.))
-                            .pl_2()
-                            .pr_3()
-                            .rounded(px(8.))
-                            .text_sm()
-                            .text_color(rgba(colors().text))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(colors().glass_hover)))
-                            .active(|style| style.bg(rgba(colors().glass_active)))
-                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
-                                this.menus.tab_menu = None;
-                                this.move_tab_to_space(id, target_idx, window, cx);
-                                if this.menus.tab_menu_focus.is_focused(window) {
-                                    this.focus_page(window, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(16.))
-                                    .child(div().size(px(7.)).rounded_full().bg(rgb(accent))),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(SharedString::from(name)),
-                            )
-                    }))
+                            .flex_col()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(move_targets.into_iter().map(
+                                |(target_idx, name, accent)| {
+                                    div()
+                                        .id(ElementId::NamedInteger(
+                                            "tab-menu-move-space".into(),
+                                            target_idx as u64,
+                                        ))
+                                        .role(Role::MenuItem)
+                                        .aria_label(SharedString::from(tf(
+                                            || format!("移至 {name}"),
+                                            || format!("Move to {name}"),
+                                        )))
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .h(px(30.))
+                                        .pl_2()
+                                        .pr_3()
+                                        .rounded(px(8.))
+                                        .text_sm()
+                                        .text_color(rgba(colors().text))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgba(colors().glass_hover)))
+                                        .active(|style| style.bg(rgba(colors().glass_active)))
+                                        .on_click(cx.listener(
+                                            move |this, _: &gpui::ClickEvent, window, cx| {
+                                                this.menus.tab_menu = None;
+                                                this.move_tab_to_space(id, target_idx, window, cx);
+                                                if this.menus.tab_menu_focus.is_focused(window) {
+                                                    this.focus_page(window, cx);
+                                                }
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(16.))
+                                                .child(
+                                                    div()
+                                                        .size(px(7.))
+                                                        .rounded_full()
+                                                        .bg(rgb(accent)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(SharedString::from(name)),
+                                        )
+                                },
+                            )),
+                    )
             })
             .child(menu_separator())
             .child(
@@ -391,5 +502,48 @@ mod tests {
                 assert_ne!(pin, remove);
             });
         }
+    }
+
+    #[test]
+    fn tab_menu_layout_keeps_bottom_item_visible_at_720x480_with_10_spaces() {
+        // Regular tab: Rename, Favorite, Duplicate, Split, Pin, Pin for Agents = 6 top actions
+        // Split tab: Rename, Favorite, Duplicate, Separate Split View, Pin, Pin for Agents = 6 top actions
+        // Pinned tab (loaded): Unload, Rename, Favorite, Duplicate, Split, New folder, Unpin, Pin for Agents = 8 top actions
+        for (kind, top_actions) in [("regular", 6), ("split", 6), ("pinned", 8)] {
+            let layout = compute_tab_menu_layout(480., top_actions, 9);
+            assert_eq!(layout.max_height, 464., "{kind} max_height");
+            assert!(
+                layout.bottom_item_visible,
+                "{kind} bottom item must remain visible: fixed={} > max={}",
+                layout.fixed_height, layout.max_height
+            );
+            assert!(layout.scrolls_move_list, "{kind} should scroll move list");
+            assert!(layout.move_list_height > 0., "{kind} move list has height");
+            assert!(
+                layout.total_height <= layout.max_height,
+                "{kind} total height fits within viewport"
+            );
+        }
+    }
+
+    #[test]
+    fn move_targets_disambiguate_duplicate_space_names() {
+        let targets = disambiguated_move_targets(
+            [
+                (0, "Space 1", 0x111111),
+                (1, "Space 5", 0x222222),
+                (2, "Space 5", 0x333333),
+                (3, "Work", 0x444444),
+            ],
+            0,
+        );
+        assert_eq!(
+            targets,
+            vec![
+                (1, "Space 5 (2)".to_string(), 0x222222),
+                (2, "Space 5 (3)".to_string(), 0x333333),
+                (3, "Work".to_string(), 0x444444),
+            ]
+        );
     }
 }

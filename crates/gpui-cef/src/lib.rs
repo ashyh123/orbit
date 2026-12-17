@@ -48,9 +48,9 @@ pub use options::{CookieSpec, Engine, RuntimeOptions, SameSite, WebviewOptions};
 pub use page::{
     is_at_host, is_browser_url, quarantine_value, unique_download_path, without_bidi_controls,
     ClientCertificate, ContextMenuBuilder, ContextTarget, CrashKind, DialogKind, Disposition,
-    DownloadAction, DownloadState, DownloadUpdate, FindResult, MediaKind, MenuEntry, NativeCommand,
-    PageAnswer, PageRequest, PageSecurity, PasswordAnswer, PasswordPrompt, PopupId, RuntimeEvent,
-    SiteCertificate, MAX_MENU_COMMAND,
+    DownloadAction, DownloadState, DownloadUpdate, FindResult, FindUpdate, MediaKind, MenuEntry,
+    NativeCommand, PageAnswer, PageRequest, PageSecurity, PasswordAnswer, PasswordPrompt, PopupId,
+    RuntimeEvent, SiteCertificate, MAX_MENU_COMMAND,
 };
 pub use panics::guard;
 pub use platform::{

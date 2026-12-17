@@ -93,6 +93,7 @@ mod tabdrag;
 mod tabs;
 mod toolbar;
 mod top_tabs;
+mod ui_review;
 mod unread;
 
 pub(crate) use agent::{DeliverOptions, DeliverPresent, FinishOutcome, Go, Keep};
@@ -400,6 +401,10 @@ pub struct BrowserWindow {
     space_motion: SpaceMotion,
     /// Sidebar visibility, peeking, width, slides, filter, and recent footer.
     sidebar: SidebarState,
+    /// Scroll handle for the horizontal top tab strip.
+    top_tabs_scroll: gpui::ScrollHandle,
+    /// One-shot flag to scroll the top tab strip to the active tab on the next render.
+    scroll_active_top_tab: Cell<bool>,
 
     traffic_lights_hidden: bool,
     /// Last applied macOS traffic light origin `(x, y)`.
@@ -469,6 +474,7 @@ pub struct BrowserWindow {
     profile_extensions: HashMap<String, Option<bool>>,
     /// Full-window Spaces Overview Gallery is open.
     spaces_overview: bool,
+    overview_nav: spaces_overview::OverviewNavigation,
     /// Cached real-page thumbnails and capture state for Spaces Overview.
     previews: PreviewState,
     /// Laid-out window bounds of the top toolbar address pill, updated each
@@ -572,6 +578,7 @@ impl BrowserWindow {
                 space_switch: None,
                 swipe: None,
                 swipe_release: None,
+                space_switcher_scroll: gpui::ScrollHandle::new(),
             },
             sidebar: SidebarState {
                 show_sidebar: true,
@@ -593,6 +600,8 @@ impl BrowserWindow {
                 task_slot_expanded: true,
                 task_history_open: false,
             },
+            top_tabs_scroll: gpui::ScrollHandle::new(),
+            scroll_active_top_tab: Cell::new(false),
             extension_panel_width: crate::prefs::extension_panel_width()
                 .unwrap_or(extensions::PANEL_DEFAULT_WIDTH)
                 .clamp(extensions::PANEL_MIN_WIDTH, extensions::PANEL_MAX_WIDTH),
@@ -629,6 +638,7 @@ impl BrowserWindow {
             reload_in_profile: None,
             profile_extensions: HashMap::new(),
             spaces_overview: false,
+            overview_nav: Default::default(),
             previews: PreviewState {
                 space_previews: HashMap::new(),
                 ephemeral_space_preview_jpegs: HashMap::new(),
@@ -1145,6 +1155,14 @@ impl BrowserWindow {
             point(px(card_left), px(card_top)),
             size(px(card_width), px(card_height)),
         );
+        let inset_island = chrome.show_toolbar;
+        let sidebar_layout = if fullscreen {
+            SidebarLayout::Fullscreen
+        } else if inset_island && !self.sidebar.show_sidebar {
+            SidebarLayout::Peeking
+        } else {
+            SidebarLayout::Window
+        };
         let sidebar = (shown > 0.001).then(|| {
             div()
                 .absolute()
@@ -1172,17 +1190,8 @@ impl BrowserWindow {
                         .bg(rgba(floating_sidebar_bg()))
                         .shadow(floating_card_shadow())
                 })
-                .child(self.render_sidebar(
-                    if fullscreen {
-                        SidebarLayout::Fullscreen
-                    } else {
-                        SidebarLayout::Window
-                    },
-                    window,
-                    cx,
-                ))
+                .child(self.render_sidebar(sidebar_layout, window, cx))
         });
-        let inset_island = chrome.show_toolbar;
         let top_tabs = inset_island && self.is_top_tabs();
         let sidebar = sidebar.filter(|_| !top_tabs);
         let page_left = if top_tabs {

@@ -6,12 +6,14 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
+import threading
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from ui_review import CliError, Review, diff, expose, find, interact, matches, wait_for_condition
+from ui_review import CliError, Review, build_pilot, interact, main
 
 
 def frame(number, surface=1):
@@ -53,33 +55,71 @@ class FakeClient:
 
 
 class ReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binary = build_pilot()
+
+    def session(self, client):
+        # Exercise the same JSONL process and private socket as the Mac launcher.
+        directory = tempfile.TemporaryDirectory(dir=Path("/tmp").resolve())
+        self.addCleanup(directory.cleanup)
+        sock = Path(directory.name) / "cli.sock"
+        self.assertLessEqual(len(os.fsencode(sock)), 103)
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(sock))
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def serve():
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as reader:
+                conn.settimeout(10)
+                for line in reader:
+                    req = json.loads(line)
+                    reply = {"id": req["id"]}
+                    try:
+                        reply["result"] = ({"protocol": 1} if req["method"] == "hello"
+                                           else client.call(req["method"], req["params"]))
+                    except CliError as exc:
+                        reply["error"] = {"code": exc.code, "message": str(exc)}
+                    except EOFError:
+                        return
+                    conn.sendall((json.dumps(reply) + "\n").encode())
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        ui = Review(self.binary, sock, self.out)
+        self.addCleanup(ui.__exit__, None, None, None)
+        return ui
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.out = Path(directory.name)
         self.client = FakeClient()
-        self.ui = Review(self.client, self.out)
+        self.ui = self.session(self.client)
 
     def test_refs_are_scoped_and_filtered_tree_keeps_visible_descendants(self):
-        nodes = expose(frame(1), 4)["nodes"]
-        self.assertEqual(nodes[0]["children"], ["u4.1", "u4.2"])
+        nodes = self.ui.request({"op": "snapshot"})["nodes"]
+        self.assertEqual(nodes[0]["children"], [nodes[1]["ref"], nodes[2]["ref"]])
         self.assertNotIn("token", nodes[0])
         self.assertNotIn("key", nodes[0])
-        self.assertEqual(len(find(nodes, {"role": "Tab", "contains": "win"})), 2)
-        target = {"within": {"within": "u4.0", "selected": False}, "name": "Close"}
-        self.assertEqual(find(nodes, target), [nodes[4]])
-        with self.assertRaisesRegex(ValueError, "stale_ref"):
-            find(nodes, "u3.4")
-        with self.assertRaisesRegex(ValueError, "one ancestor"):
-            find(nodes, {"within": {"role": "Tab"}, "name": "Close"})
+        target = {"within": {"within": nodes[0]["ref"], "selected": False}, "name": "Close"}
+        self.assertEqual(self.ui.request({"op": "find", "target": target})["matches"], [nodes[4]])
+        target = {"within": {"role": "Tab"}, "name": "Close"}
+        self.assertFalse(self.ui.request({"op": "find", "target": target})["ok"])
+        target = {"role": "Tab", "contains": "win"}
+        self.assertEqual(len(self.ui.request({"op": "find", "target": target})["matches"]), 2)
 
     def test_ref_never_rebinds_and_ambiguous_click_never_dispatches(self):
-        initial = self.ui.observe()
-        self.ui.observe()
-        other = Review(FakeClient(), self.out)
-        other.observe()
-        with self.assertRaisesRegex(ValueError, "stale_ref"):
-            other.action("click", {"target": initial["nodes"][1]["ref"]})
+        initial = self.ui.request({"op": "snapshot"})
+        self.ui.request({"op": "snapshot"})
+        other = self.session(FakeClient())
+        other.request({"op": "snapshot"})
+        result = other.request({"op": "click", "target": initial["nodes"][1]["ref"]})
+        self.assertEqual(result["code"], "stale_ref")
         for target in (initial["nodes"][1]["ref"], {"name": "Twin"}, {"typo": "Close"}):
             result = self.ui.request({"op": "ui.click", "target": target})
             self.assertFalse(result["ok"])
@@ -89,44 +129,39 @@ class ReviewTests(unittest.TestCase):
     def test_one_write_then_read_even_on_stale_backend_guard(self):
         for fail in (False, True):
             self.client.fail = fail
-            current = self.ui.observe()
+            current = self.ui.request({"op": "snapshot"})
             result = self.ui.request({"op": "click", "target": current["nodes"][4]["ref"]})
             self.assertEqual(result["ok"], not fail)
-            self.assertGreater(self.ui.frame["frame"], current["frame"])
+            self.assertGreater(self.client.frame, current["frame"])
             self.assertEqual(self.client.writes[-1], {
                 "op": "click", "guard": {"surface": 1, "token": "token-5"},
             })
         self.assertEqual(len(self.client.writes), 2)
-        self.assertEqual(self.ui.last_diff, {})
+        self.assertEqual(result["outcome"], "rejected")
 
     def test_effect_requires_independent_assertion(self):
-        self.ui.observe()
+        self.ui.request({"op": "snapshot"})
         self.assertTrue(self.ui.request({"op": "click", "target": {"id": "Button-4"}})["ok"])
         result = self.ui.request({"op": "expect", "state": {"tab_count": 1}, "timeout": 0.01})
         self.assertFalse(result["ok"])
         self.assertEqual(len(self.client.writes), 1)
-        self.assertIn("断言通过 0/1", (self.out / "report.md").read_text())
+        self.assertIn("assertions passed 0/1", (self.out / "report.md").read_text())
 
     def test_assertions_distinguish_absence_duplicates_and_invalid_selectors(self):
-        view = expose(frame(1), 1)
-        self.assertTrue(matches(view, {"target": {"name": "Twin"}, "count": 2, "focus": "page"}))
-        self.assertTrue(matches(view, {"target": {"name": "X", "within": {"id": "gone"}}, "count": 0}))
-        self.assertFalse(matches(view, {"target": {"selected": True}, "count": 2}))
+        def check(**params):
+            return self.ui.request({"op": "expect", "timeout": 0.1, **params})
+        self.assertTrue(check(target={"name": "Twin"}, count=2, focus="page")["ok"])
+        self.assertTrue(check(target={"name": "X", "within": {"id": "gone"}}, count=0)["ok"])
+        self.assertFalse(check(target={"selected": True}, count=2)["ok"])
         for invalid in ({}, {"state": {}}, {"count": 2}, {"target": "u1.1"}, {"state": {"bad": None}}):
-            with self.assertRaises(ValueError):
-                matches(view, invalid)
+            self.assertEqual(check(**invalid)["code"], "bad_request")
 
-    def test_diff_distinguishes_overlays_from_changes_on_one_surface(self):
-        before, after = frame(1), frame(2)
-        self.assertFalse(diff(before, after)["changed"])
-        after["nodes"][1]["bounds"][0] = 35
-        change = diff(before, after)
-        self.assertEqual(change["changed"], ["Tab-2"])
-        self.assertEqual(change["changes"][0]["fields"]["bounds"][1][0], 35)
-        after.update(surface=2, layer="command_bar")
-        change = diff(before, after)
-        self.assertEqual(change["added"], change["removed"])
-        self.assertEqual(change["layer"], ["browser", "command_bar"])
+    def test_live_rejects_fixture_flags_before_starting_a_browser(self):
+        for flag in ("--check", "--same-title"):
+            with patch("sys.argv", ["ui_review.py", "--live", flag]), patch("ui_review.run") as run:
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    main()
+                run.assert_not_called()
 
     def test_jsonl_recovers_from_bad_requests_and_persists_evidence_on_eof(self):
         stdin = io.StringIO('bad\n[]\n{"op":"resize","width":NaN}\n'
@@ -141,47 +176,23 @@ class ReviewTests(unittest.TestCase):
         report = Path(responses[-1]["report"]).read_text()
         self.assertIn("按钮不易发现", report)
         self.assertIn("001.png", report)
-        self.assertIn("断言通过 1/1", report)
+        self.assertIn("assertions passed 1/1", report)
 
     def test_wait_for_states_and_validation(self):
-        self.assertEqual(
-            wait_for_condition({"id": "address"}, "visible"),
-            ({"target": {"id": "address"}}, {"id": "address"}),
-        )
-        self.assertEqual(
-            wait_for_condition({"id": "address"}, "hidden"),
-            ({"target": {"id": "address"}, "count": 0}, {"id": "address"}),
-        )
-        self.assertEqual(
-            wait_for_condition({"role": "TextInput"}, "focused"),
-            ({"target": {"role": "TextInput", "focused": True}}, {"role": "TextInput", "focused": True}),
-        )
-        self.assertEqual(
-            wait_for_condition({"role": "Button"}, "enabled"),
-            ({"target": {"role": "Button", "disabled": False}}, {"role": "Button", "disabled": False}),
-        )
-        self.assertEqual(
-            wait_for_condition({"role": "Button"}, "disabled"),
-            ({"target": {"role": "Button", "disabled": True}}, {"role": "Button", "disabled": True}),
-        )
-        self.assertEqual(
-            wait_for_condition({"role": "MenuItem"}, "hit"),
-            ({"target": {"role": "MenuItem", "hit": True}}, {"role": "MenuItem", "hit": True}),
-        )
+        for args in ({"state": "unknown"}, {"target": "u1.1"}, {"target": {}},
+                     {"target": {"focused": False}, "state": "focused"},
+                     {"target": {"disabled": True}, "state": "enabled"},
+                     {"target": {"disabled": False}, "state": "disabled"},
+                     {"target": {"hit": False}, "state": "hit"}):
+            result = self.ui.request({"op": "wait_for", "target": {"role": "Tab"}, **args})
+            self.assertEqual(result["code"], "bad_request")
         for target, state in (
-            ("u1.1", "visible"),
             ({"within": "u1.0", "name": "Close"}, "visible"),
-            ({}, "visible"),
             ({"typo": 1}, "visible"),
-            ({"id": "x"}, "bogus"),
             ({"id": "x"}, 123),
-            ({"id": "x", "focused": False}, "focused"),
-            ({"id": "x", "disabled": True}, "enabled"),
-            ({"id": "x", "disabled": False}, "disabled"),
-            ({"id": "x", "hit": False}, "hit"),
         ):
-            with self.assertRaises(ValueError):
-                wait_for_condition(target, state)
+            result = self.ui.request({"op": "wait_for", "target": target, "state": state})
+            self.assertEqual(result["code"], "bad_request", (target, state, result))
 
     def test_wait_for_polls_dynamic_nodes_and_all_states(self):
         class DynamicClient(FakeClient):
@@ -214,7 +225,7 @@ class ReviewTests(unittest.TestCase):
              "children": [], "bounds": [0, 30, 80, 24]},
         ])
 
-        ui = Review(DynamicClient([node_hidden, node_ready]), self.out)
+        ui = self.session(DynamicClient([node_hidden, node_ready]))
         res = ui.request({"op": "wait_for", "target": {"id": "input-6"}, "state": "focused", "timeout": 1})
         self.assertTrue(res["ok"])
         self.assertEqual(res["waited"], {"target": {"id": "input-6"}, "state": "focused"})
@@ -231,20 +242,19 @@ class ReviewTests(unittest.TestCase):
             self.assertTrue(r["ok"], (target, state, r))
             self.assertEqual(r["matches"][0]["id"], expected_id)
 
-        ui_hide = Review(DynamicClient([node_ready, node_hidden]), self.out)
+        ui_hide = self.session(DynamicClient([node_ready, node_hidden]))
         r_hide = ui_hide.request({"op": "wait_for", "target": {"id": "input-6"}, "state": "hidden", "timeout": 1})
         self.assertTrue(r_hide["ok"])
         self.assertEqual(r_hide["matches"], [])
 
-    def test_wait_for_timeout_captures_screenshot_and_report_counts_only_expect(self):
+    def test_wait_for_timeout_captures_screenshot_and_report_counts_checks(self):
         fail = self.ui.request({"op": "wait_for", "target": {"id": "missing"}, "state": "visible", "timeout": 0.01})
         self.assertFalse(fail["ok"])
         self.assertTrue((self.out / fail["screenshot"]).is_file())
         self.assertTrue(self.ui.request({"op": "wait_for", "target": {"id": "Button-4"}, "state": "visible"})["ok"])
         self.assertTrue(self.ui.request({"op": "expect", "state": {"tab_count": 2}})["ok"])
         report = (self.out / "report.md").read_text()
-        self.assertIn("断言通过 1/1", report)
-        self.assertIn("等待完成", report)
+        self.assertIn("assertions passed 2/3", report)
         steps = json.loads((self.out / "steps.json").read_text())
         self.assertIn("after", steps[0])
         self.assertIn("after", steps[1])
@@ -275,11 +285,13 @@ class ReviewTests(unittest.TestCase):
             res["state"]["tab_count"] = 3
             return res
 
-        ui = Review(ChangingStateClient([f1, f2, f3, f3]), self.out)
-        ui.settle()
-        self.assertEqual(ui.client.frame, 4)
-        self.assertEqual(ui.frame["state"]["tab_count"], 3)
-        self.assertEqual(ui.frame["nodes"][1]["token"], "token-2-updated")
+        client = ChangingStateClient([f1, f2, f3, f3])
+        ui = self.session(client)
+        result = ui.request({"op": "snapshot"})
+        self.assertEqual(client.frame, 5)
+        self.assertEqual(result["state"]["tab_count"], 3)
+        ui.request({"op": "click", "target": result["nodes"][1]["ref"]})
+        self.assertEqual(client.writes[-1]["guard"]["token"], "token-2-updated")
 
     def test_windows_and_select_window_scope_observe_and_action(self):
         class MultiWindowClient(FakeClient):
@@ -306,7 +318,7 @@ class ReviewTests(unittest.TestCase):
                 return super().call(method, params)
 
         client = MultiWindowClient()
-        ui = Review(client, self.out)
+        ui = self.session(client)
 
         listed = ui.request({"op": "windows"})
         self.assertTrue(listed["ok"])
@@ -324,7 +336,7 @@ class ReviewTests(unittest.TestCase):
 
         bad = ui.request({"op": "select_window", "window": 99})
         self.assertFalse(bad["ok"])
-        self.assertIn("Unknown window id", bad["error"])
+        self.assertEqual(bad["code"], "stale_ref")
 
         bad_bool = ui.request({"op": "select_window", "window": True})
         self.assertFalse(bad_bool["ok"])
@@ -341,19 +353,48 @@ class ReviewTests(unittest.TestCase):
 
     def test_disconnected_error_code_on_broken_transport(self):
         class DeadClient:
-            def __init__(self, exc):
-                self.exc = exc
-
             def call(self, method, params):
-                raise self.exc
+                raise EOFError()
 
-        for exc in (BrokenPipeError("broken pipe"), ConnectionResetError("reset"), EOFError("eof")):
-            with self.subTest(exc=type(exc).__name__):
-                ui = Review(DeadClient(exc), self.out)
-                res = ui.request({"op": "snapshot"})
-                self.assertFalse(res["ok"])
-                self.assertEqual(res.get("code"), "disconnected")
-                self.assertIn(str(exc), res["error"])
+        ui = self.session(DeadClient())
+        res = ui.request({"op": "snapshot"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res.get("code"), "disconnected")
+        self.assertIsInstance(res.get("error"), str)
+        self.assertTrue(res["error"].strip())
+
+        # Also verify abrupt socket reset without a JSON-RPC reply.
+        directory = tempfile.TemporaryDirectory(dir=Path("/tmp").resolve())
+        self.addCleanup(directory.cleanup)
+        sock = Path(directory.name) / "reset.sock"
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(sock))
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def reset_serve():
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as reader:
+                conn.settimeout(10)
+                for line in reader:
+                    req = json.loads(line)
+                    if req["method"] == "hello":
+                        reply = {"id": req["id"], "result": {"protocol": 1}}
+                        conn.sendall((json.dumps(reply) + "\n").encode())
+                    else:
+                        conn.shutdown(socket.SHUT_RDWR)
+                        return
+
+        thread = threading.Thread(target=reset_serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        with Review(self.binary, sock, self.out) as reset_ui:
+            reset_res = reset_ui.request({"op": "snapshot"})
+        self.assertFalse(reset_res["ok"])
+        self.assertEqual(reset_res.get("code"), "disconnected")
+        self.assertIsInstance(reset_res.get("error"), str)
+        self.assertTrue(reset_res["error"].strip())
 
     def test_action_closing_pinned_window_unpins_and_falls_back(self):
         class ClosingWindowClient(FakeClient):
@@ -384,7 +425,7 @@ class ReviewTests(unittest.TestCase):
                     return {"dispatched": True, "frame": self.frame}
                 return super().call(method, params)
 
-        ui = Review(ClosingWindowClient(), self.out)
+        ui = self.session(ClosingWindowClient())
         selected = ui.request({"op": "select_window", "window": 2})
         self.assertTrue(selected["ok"])
         self.assertEqual(selected["selected_window"], 2)

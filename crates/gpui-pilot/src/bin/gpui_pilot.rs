@@ -14,18 +14,20 @@ mod unix_cli {
         method: String,
         out_dir: PathBuf,
         mcp_mode: bool,
+        batch: bool,
         help: bool,
     }
 
     fn print_help() {
         println!(
-            "Usage: gpui-pilot --socket <path> [--method <name>] [--out <dir>] [--mcp] [--help]\n\
+            "Usage: gpui-pilot --socket <path> [--method <name>] [--out <dir>] [--mcp | --batch] [--help]\n\
              \n\
              Options:\n\
              \t--socket <path>   Unix socket exposed by the target GPUI app\n\
              \t--method <name>   JSON-RPC method name (default: dev_verify_ui)\n\
              \t--out <dir>       Output directory for report.md, steps.json, and PNGs\n\
              \t--mcp             Run as a stdio MCP JSON-RPC 2.0 server\n\
+             \t--batch           Stop on the first failure. Require a successful assertion.\n\
              \t--help            Show this help message"
         );
     }
@@ -36,6 +38,7 @@ mod unix_cli {
             method: "dev_verify_ui".to_owned(),
             out_dir: PathBuf::from("target/gpui-pilot"),
             mcp_mode: false,
+            batch: false,
             help: false,
         };
         let mut args = std::env::args().skip(1);
@@ -43,6 +46,7 @@ mod unix_cli {
             match arg.as_str() {
                 "--help" | "-h" => cfg.help = true,
                 "--mcp" => cfg.mcp_mode = true,
+                "--batch" => cfg.batch = true,
                 "--socket" => {
                     let val = args.next().ok_or("missing value for --socket")?;
                     cfg.socket = Some(PathBuf::from(val));
@@ -56,6 +60,9 @@ mod unix_cli {
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
+        }
+        if cfg.batch && cfg.mcp_mode {
+            return Err("--mcp and --batch are mutually exclusive".into());
         }
         Ok(cfg)
     }
@@ -90,10 +97,15 @@ mod unix_cli {
         ExitCode::SUCCESS
     }
 
-    fn run_shell(mut session: Session) -> ExitCode {
+    fn run_shell(mut session: Session, batch: bool) -> ExitCode {
+        let mut verified = false;
+        let mut failed = false;
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
+            let Ok(line) = line else {
+                failed = true;
+                break;
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -101,15 +113,38 @@ mod unix_cli {
                 Ok(v) => v,
                 Err(e) => {
                     emit(&json!({ "ok": false, "error": e.to_string() }));
+                    if batch {
+                        failed = true;
+                        break;
+                    }
                     continue;
                 }
             };
             if command == json!({ "op": "quit" }) {
                 break;
             }
-            emit(&session.request(command));
+            let result = session.request(command);
+            emit(&result);
+            if batch {
+                if result["ok"] != true {
+                    failed = true;
+                    break;
+                }
+                if result.get("dispatched").is_some() {
+                    verified = false;
+                }
+                verified |= result.get("verified").is_some() || result.get("waited").is_some();
+            }
         }
-        emit(&json!({ "report": session.report_path().display().to_string() }));
+        let report = session.report_path();
+        if batch && !failed && !verified {
+            emit(&json!({"ok":false,"error":"Batch requires an assertion after the last input"}));
+            failed = true;
+        }
+        emit(&json!({ "report": report.display().to_string() }));
+        if failed {
+            return ExitCode::FAILURE;
+        }
         ExitCode::SUCCESS
     }
 
@@ -151,7 +186,7 @@ mod unix_cli {
                 return ExitCode::from(2);
             }
         };
-        run_shell(session)
+        run_shell(session, cfg.batch)
     }
 }
 

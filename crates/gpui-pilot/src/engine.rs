@@ -59,7 +59,7 @@ pub fn control(
     id: NodeId,
     n: &Node,
     focus: Option<NodeId>,
-    state: &Value,
+    context: &Value,
 ) -> Option<(Value, Option<Position>)> {
     let root = n.role() == Role::Window;
     let view = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
@@ -104,23 +104,21 @@ pub fn control(
     {
         value["disabled"] = json!(true);
     }
-    if root {
-        // Guard window-level shortcuts against a change of active view/tab even with identical titles.
-        value["focus_key"] = json!([
-            focus.map(|f| f.0.to_string()),
-            state["active_space_id"],
-            state["active_tab_id"],
-            state["active_tab_url"],
-            state["spaces_overview"]
-        ]);
-    }
-    value["token"] = json!(token(&value));
+    compute_guard_token(&mut value, root, focus, context);
     value["children"] = json!(n
         .children()
         .iter()
         .map(|c| c.0.to_string())
         .collect::<Vec<_>>());
     Some((value, position))
+}
+
+fn compute_guard_token(value: &mut Value, root: bool, focus: Option<NodeId>, context: &Value) {
+    if root {
+        value["focus_key"] = json!(focus.map(|f| f.0.to_string()));
+    }
+    let tok = token(&(&*value, context));
+    value["token"] = json!(tok);
 }
 
 fn mouse_move(w: &mut Window, cx: &mut App, position: Position, held: bool) {
@@ -157,7 +155,7 @@ pub fn act(
     cx: &mut App,
     op: Operation,
     guard: &Value,
-    state: &Value,
+    context: &Value,
 ) -> Result<Value> {
     let (tree, focus, frame) = w.ui_review_frame().ok_or_else(stale)?;
     let expected = guard["token"].as_str().ok_or_else(stale)?;
@@ -165,7 +163,7 @@ pub fn act(
         .nodes
         .iter()
         .find_map(|(key, n)| {
-            let (val, pos) = control(w, *key, n, focus, state)?;
+            let (val, pos) = control(w, *key, n, focus, context)?;
             (val["token"] == expected).then_some((val, pos))
         })
         .ok_or_else(stale)?;
@@ -286,9 +284,10 @@ fn observe_surface<H: UiReviewHost>(
 ) -> Result<CapturedFrame> {
     let (layer, input) = match &surface.overlay {
         Some(ov) => (ov.layer, ov.window),
-        None => ("browser", surface.primary),
+        None => (host.primary_layer(), surface.primary),
     };
 
+    let context = host.guard_context(&surface.state);
     let mut base_origin: Option<(f32, f32, f32)> = None;
     let mut base_image = None;
     let mut overlay_layer = None;
@@ -319,8 +318,7 @@ fn observe_surface<H: UiReviewHost>(
                     if is_input {
                         focus = host.focus_kind(&view, window, cx);
                         for (id, node) in &tree.nodes {
-                            if let Some((value, _)) =
-                                control(window, *id, node, focused, &surface.state)
+                            if let Some((value, _)) = control(window, *id, node, focused, &context)
                             {
                                 nodes.push(value);
                             }
@@ -450,11 +448,66 @@ where
         respond(Err(stale()));
         return;
     }
+    let context = host.guard_context(&surface.state);
     let reply = input
         .update(cx, |_, w, cx| {
-            inspect(w, cx, |w, cx| act(w, cx, op, &guard, &surface.state))
+            inspect(w, cx, |w, cx| act(w, cx, op, &guard, &context))
         })
         .map_err(|_| stale())
         .and_then(|r| r);
     respond(reply);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_token_tracks_focus_key_on_window_and_guard_context() {
+        let base = json!({
+            "key": "1",
+            "id": "window",
+            "role": "Window",
+            "bounds": [0.0, 0.0, 800.0, 600.0],
+            "focused": false,
+        });
+        let ctx_a = json!({ "tab_id": 1, "layer": "browser" });
+        let ctx_b = json!({ "tab_id": 2, "layer": "browser" });
+
+        let mut win_a = base.clone();
+        compute_guard_token(&mut win_a, true, Some(NodeId(10)), &ctx_a);
+        assert_eq!(win_a["focus_key"], json!("10"));
+
+        let mut win_a_repeat = base.clone();
+        compute_guard_token(&mut win_a_repeat, true, Some(NodeId(10)), &ctx_a);
+        assert_eq!(win_a["token"], win_a_repeat["token"]);
+
+        let mut win_focus_changed = base.clone();
+        compute_guard_token(&mut win_focus_changed, true, Some(NodeId(20)), &ctx_a);
+        assert_eq!(win_focus_changed["focus_key"], json!("20"));
+        assert_ne!(win_a["token"], win_focus_changed["token"]);
+
+        let mut win_unfocused = base.clone();
+        compute_guard_token(&mut win_unfocused, true, None, &ctx_a);
+        assert_eq!(win_unfocused["focus_key"], Value::Null);
+        assert_ne!(win_a["token"], win_unfocused["token"]);
+
+        let mut win_ctx_changed = base.clone();
+        compute_guard_token(&mut win_ctx_changed, true, Some(NodeId(10)), &ctx_b);
+        assert_ne!(win_a["token"], win_ctx_changed["token"]);
+
+        // Non-root controls omit focus_key and are unaffected by focus changes on other nodes,
+        // while still being invalidated by guard_context changes.
+        let mut child_a = base.clone();
+        compute_guard_token(&mut child_a, false, Some(NodeId(10)), &ctx_a);
+        assert!(child_a.get("focus_key").is_none());
+
+        let mut child_other_focus = base.clone();
+        compute_guard_token(&mut child_other_focus, false, Some(NodeId(20)), &ctx_a);
+        assert_eq!(child_a["token"], child_other_focus["token"]);
+
+        let mut child_ctx_changed = base;
+        compute_guard_token(&mut child_ctx_changed, false, Some(NodeId(10)), &ctx_b);
+        assert_ne!(child_a["token"], child_ctx_changed["token"]);
+    }
 }
