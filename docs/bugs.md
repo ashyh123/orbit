@@ -120,6 +120,7 @@
 | [BUG-110](#bug-110) | 已修复 | [P2] 窄窗口（`480×600`）展开侧栏时地址栏被压窄至约 `40px`，网址不可见且站点设置图标溢出叠压右边框 | `app/src/browser/toolbar.rs` | 2026-12-17 |
 | [BUG-111](#bug-111) | 已修复 | [P3] 侧栏底部 `+` 按钮（`sidebar-space-add`）图标/ID 与语义标签（“空间概览”）及点击行为不一致 | `app/src/browser/spaces.rs` | 2026-12-17 |
 | [BUG-112](#bug-112) | 已修复 | [P2] Pilot 钉选窗口在连接存活期间关闭时静默回退到主窗口，未返回文档承诺的 `selection_required: true` | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
+| [BUG-113](#bug-113) | 已修复 | [P2] Pilot 等待静止界面变化时，临近截止仍发起读取导致断连 | `crates/gpui-pilot/src/client/observe.rs` | 2026-12-18 |
 
 ---
 
@@ -1361,3 +1362,13 @@
 - **修复**：在 `Session::windows` 与 `Session::observe_until` 发现已钉选窗口从 `list_windows` 消失时立即清空 `selected_window`/`frame` 并置位 `selection_required = true`（保留动作自身关闭窗口时返回 `window_closed` 的契约），同步更新 README 与中文文档。
 - **验证**：`cargo test -p gpui-pilot --no-default-features`（44 passed，含新增 `external_pinned_window_close_requires_explicit_reselection_via_windows` 与 `observe_externally_closed_pinned_window_sets_selection_required`）及 `python3 -m unittest scripts/test_ui_review.py`（16 passed）。
 - **完整排查记录**：`git show bf42bff:docs/bugs.md`
+
+---
+
+<a id="bug-113"></a>
+## BUG-113　Pilot 等待静止界面变化时，临近截止仍发起读取导致断连
+
+- **状态** `已修复` · P2 · 2026-12-18 · `crates/gpui-pilot/src/client/observe.rs`
+- **根因** 在 `0f4e658` 上，`snapshot(since)` 休眠前检查剩余预算，醒来后直接发起下一次读取。隔离 Sedna OSR 空白页上设置 600 ms 等待，每次只读回复最少经过 60 ms 才转发。已有 4 次有效采样，仍在只剩 11–18 ms 时发起第 5 次读取，导致连接被作废。运行 `20261218-171516-754366` 的限速组 4/4 断连，直接转发组 0/4 断连。
+- **修复** 预留至少 20 ms 或本轮最长读取耗时的两倍，休眠后重新检查。预算不足就返回最近一次完整采样和可继续使用的版本。真实传输失败仍作废连接，避免 [BUG-103](#bug-103) 的迟到回复污染下次操作。
+- **验证** 新增 `tests/wire_faults.rs::slow_idle_watch_keeps_connection_and_returns_reusable_revision`，复核无变化、复用版本和后续变化。实机 `20261218-173357-628574/latency.jsonl` 复跑同一延迟序列，两组均 4/4 正常。另一次直连 `20261218-173403-215123/idle.jsonl` 的 12 次等待全部正常。受控延迟用于复现，不能据此估计日常发生率。

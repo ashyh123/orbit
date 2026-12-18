@@ -11,7 +11,26 @@ Sedna 的原生 GPUI 评审引擎已解耦到独立的 [`crates/gpui-pilot/`](..
 - **原生 CLI 与 MCP**：`just ui-review` 使用 Cargo 构建并启动 Rust `gpui-pilot`。Python 负责隔离环境、启动和清理，JSONL 和 MCP 共用 Rust 会话。也可以直接连接隔离实例的私有 `cli.sock`：
   - 交互式 JSONL 会话：`gpui-pilot --socket <path>`
   - stdio MCP 服务：`gpui-pilot --socket <path> --mcp`（暴露 16 个工具：`ui_snapshot`、`ui_find`、`ui_click`、`ui_hover`、`ui_drag`、`ui_scroll`、`ui_type`、`ui_press`、`ui_resize`、`ui_diff`、`ui_expect`、`ui_wait_for`、`ui_screenshot`、`ui_note`、`ui_windows`、`ui_select_window`；采用惰性 socket 连接，应用启动前即可响应 `initialize` / `ping` / `tools/list`，应用重启断开时返回 `code: "disconnected"` 并在下次请求时自动重连）
-- **独立导出**：运行 `bash scripts/export_gpui_pilot.sh [--gpui-path <path>] <target-dir>` 可将 `crates/gpui-pilot/` 与 `patches/gpui-ui-review.patch` 导出到空白或不存在的目标目录（拒绝非空目录、文件或符号链接以防覆盖）。`--no-default-features` 可跳过编译 GPUI；若需离线生成 `Cargo.lock` 或使用本地补丁副本，建议直接传入 `--gpui-path vendor/zed/crates/gpui`（将 `gpui` 写为本地 `path` 依赖）。
+- **独立导出**：运行 `bash scripts/export_gpui_pilot.sh [--gpui-path <path>] <target-dir>` 可将 `crates/gpui-pilot/` 与 `patches/gpui-ui-review.patch`、`patches/gpui-ui-timeline.patch` 导出到空白或不存在的目标目录（拒绝非空目录、文件或符号链接以防覆盖）。`--no-default-features` 可跳过编译 GPUI；若需离线生成 `Cargo.lock` 或使用本地补丁副本，建议直接传入 `--gpui-path vendor/zed/crates/gpui`（将 `gpui` 写为本地 `path` 依赖）。
+
+## 让外部 AI 观察你操作 GPUI
+
+首次运行前按下节准备补丁并执行 `just bundle`。在已解锁的 Mac 上选一种模式。
+
+| 命令 | 用途 |
+|---|---|
+| `just ui-review --watch` | 打开可见的隔离开发窗口，从空白页开始。你操作窗口，外部观察者持续读取标准输出。按 Ctrl-C 结束并清理测试实例。 |
+| `just ui-review --live --record` | 在后台由外部代理逐步发出 JSONL 动作，第二条只读连接独立记录时间线。标准输出保留原有一问一答格式。 |
+| `just ui-review --check --record` | 使用本地固定页面执行回归并保存时间线。 |
+
+`--watch` 首行提供路径，随后每行是一个事件。AI 端需要持续消费 JSONL 或跟随 `timeline.jsonl`。模型是否立刻响应取决于外部客户端的调度。Sedna 不运行模型，也不上传事件。三种模式均使用临时 HOME。只读订阅走已启用开发验证的私有 `cli.sock`，不改变 MCP 工具。独立使用时，在专用连接运行 `gpui-pilot --socket <path> --follow --out <新目录>`，可用 `--window <id>` 指定窗口。
+
+- 每条时间线固定在一个非隐私主窗口及其当前弹窗。单个窗口同时接受一个观察端。独立的设置窗口需要另选。窗口关闭会发出 `closed`，连接关闭即解除订阅，不自动跟随新窗口。
+- `source=platform` 表示经过 GPUI 平台输入回调，包括指针按下、释放、目标切换、拖动、滚动和命名导航键或命令组合。合成的系统事件也可走这条路径。`source=pilot` 记录经过校验的自动化操作。`source=gpui` 报告开始、变化和关闭。输入记录不代表任务成功。
+- `seq` 是会话内递增编号。`t_us` 是相对订阅开始的微秒数。`after_input` 只指最近的输入。网络、动画和其他异步变化也可能随后出现。要用 `expect` 或任务状态判断结果。
+- 客户端保持一个等待中的读取，事件可直接唤醒它。空闲时每秒回一次空批次，不为此重画或调用 `snapshot`。每个观察端最多缓冲 128 条。出现 `dropped_before` 或 `data.truncated` 时，另取快照建立基线。不要补发输入。传统 `snapshot(since)` 保留只读轮询和独立版本。
+- `timeline.jsonl`、`timeline.md`、`timeline.html` 位于同一运行目录，逐条写入，拒绝覆盖已有时间线。HTML 支持按控件筛选和展开差异，录制中刷新可看新增事件。时间线略去普通字符、输入正文、控件文案、网址和图片。控件标识、命令组合、时间与布局仍可能敏感。宿主应使用稳定且不含个人信息的 ID。常规 `--record` 的独立动作日志、显式截图和应用日志可能含页面或输入内容，仅保存在本机。
+- 观察范围限于已接入的 GPUI 窗口。画面没有语义变化时，不会为每一个像素或动画帧发事件。网站 DOM、原生 CEF 子窗口、系统菜单和输入法组合过程需另外验证。
 
 ## 准备
 
@@ -74,7 +93,7 @@ just ui-review --bundle "target/preview/Sedna Preview.app"
 
 ## 持续观察
 
-取得快照后可请求 `{"op":"snapshot","since":17,"timeout":2}`，把 17 换成本会话最新的 `revision`。客户端在同一条请求内按约 100 毫秒的间隔只读采样，发现控件、层级、焦点、窗口或状态变化时返回 `changed:true`、`diff` 和新快照。无变化时返回 `changed:false`。两种响应都要更新版本和引用。仅帧号、内部校验令牌变化时不会唤醒。过期版本会被拒绝，断线后重新取快照。采样可能错过短暂动画或纯像素变化，调用方需要再次发起等待。
+取得快照后可请求 `{"op":"snapshot","since":17,"timeout":2}`，把 17 换成本会话最新的 `revision`。客户端在同一条请求内按约 100 毫秒的间隔只读采样，发现控件、层级、焦点、窗口或状态变化时返回 `changed:true`、`diff` 和新快照。余下时间不足以安全再读取时（预留至少 20 毫秒或本轮最长读取耗时的两倍），返回最近一次完整采样。`changed:false` 仅表示此次采样未见变化。两种响应都要更新版本和引用。仅帧号、内部校验令牌变化时不会唤醒。过期版本会被拒绝，断线后重新取快照。采样可能错过短暂动画或纯像素变化，调用方需要再次发起等待。
 
 浏览器 `state` 还提供以下证据。
 
