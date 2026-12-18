@@ -1,5 +1,6 @@
 //! Native Unix-socket client and stateful review session for `gpui-pilot`.
 
+pub mod follow;
 mod observe;
 use observe::{timeout, Expectation};
 
@@ -177,7 +178,7 @@ impl Session {
                 "Connection changed. Use select_window to choose a window or null for primary.",
             ));
         }
-        let mut result = poll_until_deadline(deadline, "new GPUI frame", |dl| {
+        let mut result = match poll_until_deadline(deadline, "new GPUI frame", |dl| {
             let remaining = dl.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(PilotError::failed("timed out waiting for new GPUI frame"));
@@ -195,7 +196,24 @@ impl Session {
                 }
             }
             Ok(Some(res))
-        })?;
+        }) {
+            Ok(res) => res,
+            Err(err) if err.code == code::STALE_REF => {
+                if let Some(pinned) = self.selected_window {
+                    let listing = self.call_ui(json!({ "op": "list_windows" }))?;
+                    if !window_in_listing(&listing, pinned) {
+                        self.selected_window = None;
+                        self.frame = None;
+                        self.selection_required = true;
+                        return Err(PilotError::stale_ref(
+                            "Pinned window is no longer available. Use select_window to choose a window or null for primary.",
+                        ));
+                    }
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
         if capture {
             let png_b64 = result
@@ -264,6 +282,13 @@ impl Session {
 
     pub fn windows(&mut self) -> Result<Value, PilotError> {
         let mut res = self.call_ui(json!({ "op": "list_windows" }))?;
+        if let Some(pinned) = self.selected_window {
+            if !window_in_listing(&res, pinned) {
+                self.selected_window = None;
+                self.frame = None;
+                self.selection_required = true;
+            }
+        }
         res["selected_window"] = json!(self.selected_window);
         if self.selection_required {
             res["selection_required"] = json!(true);
@@ -292,14 +317,7 @@ impl Session {
         };
         if let Some(id) = target {
             let listing = self.call_ui(json!({ "op": "list_windows" }))?;
-            let found = listing
-                .get("windows")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|w| w.get("window").and_then(Value::as_u64) == Some(id))
-                });
-            if !found {
+            if !window_in_listing(&listing, id) {
                 return Err(PilotError::stale_ref(
                     "Requested window is no longer available. List windows again.",
                 ));
@@ -452,6 +470,7 @@ impl Session {
         let prev_surface = before.get("surface").and_then(Value::as_u64).unwrap_or(0);
         let ack_frame = ack.get("frame").and_then(Value::as_u64).unwrap_or(0);
         let mut closed_window: Option<u64> = None;
+        let pinned_before = self.selected_window;
         let post = self
             .observe(
                 false,
@@ -461,19 +480,10 @@ impl Session {
             .and_then(|_| self.settle());
         if let Err(err) = post {
             if err.code == code::STALE_REF {
-                if let Some(pinned) = self.selected_window {
-                    let listing = self.call_ui(json!({ "op": "list_windows" }))?;
-                    let still_open = listing
-                        .get("windows")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| {
-                            arr.iter()
-                                .any(|w| w.get("window").and_then(Value::as_u64) == Some(pinned))
-                        });
-                    if !still_open {
+                if let Some(pinned) = pinned_before {
+                    if self.selection_required && self.selected_window.is_none() {
                         closed_window = Some(pinned);
-                        self.selected_window = None;
-                        self.frame = None;
+                        self.selection_required = false;
                         self.observe(false, None, Duration::from_secs(5))?;
                         self.settle()?;
                     } else {
@@ -824,4 +834,14 @@ impl LazySession {
         }
         self.session.as_mut().unwrap().request(command)
     }
+}
+
+fn window_in_listing(listing: &Value, id: u64) -> bool {
+    listing
+        .get("windows")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|w| w.get("window").and_then(Value::as_u64) == Some(id))
+        })
 }

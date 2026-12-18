@@ -156,6 +156,65 @@ class ReviewTests(unittest.TestCase):
         for invalid in ({}, {"state": {}}, {"count": 2}, {"target": "u1.1"}, {"state": {"bad": None}}):
             self.assertEqual(check(**invalid)["code"], "bad_request")
 
+    def test_watch_is_explicit_and_always_isolated_from_fixture_mode(self):
+        with patch("sys.argv", ["ui_review.py", "--watch"]), patch("ui_review.run") as run:
+            self.assertEqual(main(), 0)
+            options = run.call_args.args[0]
+            self.assertTrue(options.watch and options.live and not options.record)
+        for flag in ("--check", "--same-title", "--record"):
+            with patch("sys.argv", ["ui_review.py", "--watch", flag]), patch("ui_review.run") as run:
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    main()
+                run.assert_not_called()
+
+    def test_follow_keeps_jsonl_separate_and_writes_safe_readable_files(self):
+        events = [
+            {"window": 9, "surface": 9, "kind": "start", "seq": 1,
+             "source": "gpui", "t_us": 0, "data": {"layer": "primary"}},
+            {"window": 9, "surface": 9, "kind": "input", "seq": 2,
+             "source": "platform", "t_us": 25, "data": {"action": "press", "key": "cmd-l"}},
+            {"window": 9, "surface": 10, "kind": "change", "seq": 3,
+             "source": "gpui", "t_us": 40, "after_input": 2, "data": {"layer": "<script>bad</script>"}},
+            {"window": 9, "surface": 9, "kind": "closed", "seq": 4,
+             "source": "gpui", "t_us": 45, "data": {}},
+        ]
+        with tempfile.TemporaryDirectory(dir=Path("/tmp").resolve()) as d:
+            sock = Path(d) / "observer.sock"
+            self.assertLessEqual(len(os.fsencode(sock)), 103)
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(sock))
+                server.listen(1)
+                server.settimeout(5)
+                with subprocess.Popen([self.binary, "--socket", sock, "--follow", "--out", self.out,
+                                       "--window", "9"], stdout=subprocess.PIPE, text=True) as proc:
+                    try:
+                        conn, _ = server.accept()
+                        with conn, conn.makefile("rb") as reader:
+                            conn.settimeout(5)
+                            for i, event in enumerate([None, *events]):
+                                req = json.loads(reader.readline())
+                                if i:
+                                    self.assertEqual(req["params"], {"op": "timeline", "window": 9,
+                                                                    "after": i - 1 or None})
+                                    result = {"events": [event], "cursor": i, "dropped": 0}
+                                else:
+                                    self.assertEqual(req["method"], "hello")
+                                    result = {"protocol": 1}
+                                conn.sendall((json.dumps({"id": req["id"], "result": result}) + "\n").encode())
+                        stdout, _ = proc.communicate(timeout=5)
+                        self.assertEqual(proc.returncode, 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            self.assertEqual(list(map(json.loads, stdout.splitlines())), events)
+            self.assertEqual((self.out / "timeline.jsonl").read_text(), stdout)
+            for ext in ("html", "md", "jsonl"):
+                self.assertEqual((self.out / f"timeline.{ext}").stat().st_mode & 0o777, 0o600)
+            html = (self.out / "timeline.html").read_text()
+            self.assertNotIn("<script>bad", html)
+            self.assertIn("cmd-l", html)
+            self.assertIn("after #2", html)
+
     def test_live_rejects_fixture_flags_before_starting_a_browser(self):
         for flag in ("--check", "--same-title"):
             with patch("sys.argv", ["ui_review.py", "--live", flag]), patch("ui_review.run") as run:
@@ -505,6 +564,7 @@ class ExportGpuiPilotTests(unittest.TestCase):
             self.assertIn(f'path = "{gpui_dir.resolve()}"', cargo_toml)
             self.assertNotIn('git = "https://github.com/zed-industries/zed"', cargo_toml)
             self.assertTrue((target / "patches" / "gpui-ui-review.patch").is_file())
+            self.assertTrue((target / "patches" / "gpui-ui-timeline.patch").is_file())
 
             lock_res = subprocess.run(
                 ["cargo", "generate-lockfile", "--offline"],

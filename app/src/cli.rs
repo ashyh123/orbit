@@ -26,7 +26,9 @@ fn dev_verify_enabled() -> bool {
 }
 
 pub(crate) fn background_ui_review() -> bool {
-    dev_verify_enabled() && ui_review::available()
+    dev_verify_enabled()
+        && ui_review::available()
+        && crate::dev::var("ORBIT_DEV_UI_VISIBLE").as_deref() != Ok("1")
 }
 
 struct CliServer {
@@ -99,6 +101,7 @@ fn receive(message: Inbound, cx: &mut App) {
             }
         }
         Inbound::Closed { connection } => {
+            gpui_pilot::timeline::disconnect(connection, cx);
             if cx.has_global::<CliServer>() {
                 cx.global_mut::<CliServer>().connections.remove(&connection);
             }
@@ -113,7 +116,7 @@ fn receive(message: Inbound, cx: &mut App) {
             else {
                 return;
             };
-            handle_request(request, replies, cx);
+            handle_request(connection, request, replies, cx);
         }
     }
 }
@@ -164,7 +167,7 @@ fn immediate_reply_with_verify(request: &Request, verify_enabled: bool) -> Optio
     }
 }
 
-fn handle_request(request: Request, replies: Replies, cx: &mut App) {
+fn handle_request(connection: u64, request: Request, replies: Replies, cx: &mut App) {
     if let Some(reply) = immediate_reply(&request) {
         send_reply(&replies, reply);
         return;
@@ -174,7 +177,7 @@ fn handle_request(request: Request, replies: Replies, cx: &mut App) {
         "import_run" => handle_import_run(request, replies, cx),
         "status" => send_reply(&replies, handle_status(&request, cx)),
         "dev_verify_ui" if dev_verify_enabled() && ui_review::available() => {
-            ui_review::handle(request, replies, cx)
+            ui_review::handle(connection, request, replies, cx)
         }
         "dev_verify_state" if dev_verify_enabled() => {
             send_reply(&replies, handle_dev_verify_state(&request, cx))

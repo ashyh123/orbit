@@ -740,3 +740,216 @@ fn snapshot_since_preserves_baseline_on_ready_false_timeout_and_select_window_in
     drop(session);
     server.join().unwrap();
 }
+
+fn spawn_external_close_server(
+    host: Host,
+    window_2_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    thread::spawn(move || {
+        let mut peer = host.handshake();
+        let mut tick = 0_u64;
+        loop {
+            let mut line = String::new();
+            if peer.0.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["params"]["op"].as_str().unwrap() {
+                "list_windows" => {
+                    let windows = if window_2_open.load(AtomicOrdering::Acquire) {
+                        json!([{"window": 1, "kind": "browser"}, {"window": 2, "kind": "settings"}])
+                    } else {
+                        json!([{"window": 1, "kind": "browser"}])
+                    };
+                    peer.reply(&req, json!({ "windows": windows }));
+                }
+                "observe" => {
+                    tick += 1;
+                    let target_win = req["params"].get("window").and_then(Value::as_u64);
+                    if target_win == Some(2) && !window_2_open.load(AtomicOrdering::Acquire) {
+                        writeln!(
+                            peer.0.get_mut(),
+                            "{}",
+                            json!({"id": req["id"], "error": {"code": "stale_ref", "message": "Window 2 not found"}})
+                        )
+                        .unwrap();
+                    } else {
+                        let mut view = frame();
+                        view["window"] = json!(target_win.unwrap_or(1));
+                        view["frame"] = json!(tick);
+                        peer.reply(&req, view);
+                    }
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+    })
+}
+
+#[test]
+fn external_pinned_window_close_requires_explicit_reselection_via_windows() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let window_2_open = Arc::new(AtomicBool::new(true));
+    let server = spawn_external_close_server(host, Arc::clone(&window_2_open));
+
+    let selected = session.request(json!({"op":"select_window","window":2}));
+    assert_eq!(selected["ok"], true);
+    assert_eq!(selected["selected_window"], 2);
+
+    // Pinned window disappears externally while the socket stays connected.
+    window_2_open.store(false, AtomicOrdering::Release);
+
+    let listing = session.request(json!({"op":"windows"}));
+    assert_eq!(listing["ok"], true);
+    assert_eq!(listing["selected_window"], Value::Null);
+    assert_eq!(listing["selection_required"], true);
+
+    let blocked = session.request(json!({"op":"snapshot"}));
+    assert_eq!(blocked["ok"], false);
+    assert_eq!(blocked["code"], "stale_ref");
+
+    let reselected = session.request(json!({"op":"select_window","window":null}));
+    assert_eq!(reselected["ok"], true);
+    assert_eq!(reselected["selected_window"], Value::Null);
+    assert_eq!(reselected["window"], 1);
+
+    let recovered = session.request(json!({"op":"snapshot"}));
+    assert_eq!(recovered["ok"], true);
+    assert_eq!(recovered["window"], 1);
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn observe_externally_closed_pinned_window_sets_selection_required() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let window_2_open = Arc::new(AtomicBool::new(true));
+    let server = spawn_external_close_server(host, Arc::clone(&window_2_open));
+
+    let selected = session.request(json!({"op":"select_window","window":2}));
+    assert_eq!(selected["ok"], true);
+    assert_eq!(selected["selected_window"], 2);
+
+    // Pinned window disappears externally; next operation is snapshot (observe) before windows().
+    window_2_open.store(false, AtomicOrdering::Release);
+
+    let snap_err = session.request(json!({"op":"snapshot"}));
+    assert_eq!(snap_err["ok"], false);
+    assert_eq!(snap_err["code"], "stale_ref");
+
+    let listing = session.request(json!({"op":"windows"}));
+    assert_eq!(listing["ok"], true);
+    assert_eq!(listing["selected_window"], Value::Null);
+    assert_eq!(listing["selection_required"], true);
+
+    let still_blocked = session.request(json!({"op":"snapshot"}));
+    assert_eq!(still_blocked["ok"], false);
+    assert_eq!(still_blocked["code"], "stale_ref");
+
+    let reselected = session.request(json!({"op":"select_window","window":1}));
+    assert_eq!(reselected["ok"], true);
+    assert_eq!(reselected["selected_window"], 1);
+    assert_eq!(reselected["window"], 1);
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn slow_idle_watch_keeps_connection_and_returns_reusable_revision() {
+    // BUG-113. A 60 ms reply arriving on a 600 ms watch's final, short
+    // read used to poison the connection even after four valid samples.
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let server = thread::spawn(move || {
+        let mut peer = host.handshake();
+        let mut slow = false;
+        let mut changed = false;
+        loop {
+            let mut line = String::new();
+            if peer.0.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["params"]["op"].as_str().unwrap() {
+                "observe" => {
+                    if slow {
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    let mut view = frame();
+                    if changed {
+                        view["state"]["loaded"] = json!(true);
+                    }
+                    peer.reply(&req, view);
+                }
+                "list_windows" => {
+                    changed = slow;
+                    slow = true;
+                    peer.reply(&req, json!({"windows":[{"window":2,"kind":"settings"}]}));
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+    });
+    let first = session.request(json!({"op":"snapshot"}));
+    assert_eq!(session.request(json!({"op":"windows"}))["ok"], true);
+    let idle = session.request(json!({"op":"snapshot","since":first["revision"],"timeout":0.6}));
+    assert_eq!(idle["changed"], false, "{idle}");
+    assert_eq!(session.request(json!({"op":"windows"}))["ok"], true);
+    let next = session.request(json!({"op":"snapshot","since":idle["revision"],"timeout":0.6}));
+    assert_eq!(next["diff"]["state"]["loaded"], json!([null, true]));
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn timeline_is_pinned_handles_gaps_and_rejects_unannounced_sequence_or_window_changes() {
+    use gpui_pilot::client::follow::TimelineReader;
+    for (seq, window) in [(6, 2), (5, 3)] {
+        let host = Host::new();
+        let mut client = SocketClient::connect(&host.path, "test_ui").unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = host.handshake();
+            for (after, cursor, dropped, kind, id) in [
+                (None, 1, 0, "start", 2),
+                (Some(1), 4, 2, "change", 2),
+                (Some(4), seq, 0, "change", window),
+            ] {
+                let req = peer.next("timeline");
+                assert_eq!(req["params"]["after"], json!(after));
+                assert_eq!(req["params"]["window"], 2);
+                peer.reply(
+                    &req,
+                    json!({"cursor":cursor,"dropped":dropped,"events":[{
+                        "seq":cursor,"t_us":cursor*1000,"kind":kind,"source":"gpui",
+                        "window":id,"surface":id,"data":{}
+                    }]}),
+                );
+            }
+            peer.closed();
+        });
+        client.hello().unwrap();
+        let mut reader = TimelineReader::new(client, Some(2));
+        assert_eq!(reader.read().unwrap()[0]["kind"], "start");
+        assert_eq!(reader.read().unwrap()[0]["dropped_before"], 2);
+        assert_eq!(reader.read().unwrap_err().code, "disconnected");
+        assert_eq!(reader.read().unwrap_err().code, "disconnected");
+        drop(reader);
+        server.join().unwrap();
+    }
+}

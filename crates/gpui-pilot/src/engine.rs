@@ -177,6 +177,7 @@ pub fn act(
             }
             let key = Keystroke::parse(&key)
                 .map_err(|_| PilotError::bad_request("Invalid GPUI keystroke"))?;
+            crate::timeline::pilot(w, cx, &node, "press", Some(&key));
             w.dispatch_keystroke(key.clone(), cx);
             w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: key }), cx);
         }
@@ -193,6 +194,7 @@ pub fn act(
             if !w.ui_review_input(&text, cx) {
                 return Err(PilotError::bad_request("No input handler"));
             }
+            crate::timeline::pilot(w, cx, &node, "type", None);
         }
         Operation::Resize { width, height } => {
             if node["role"] != "Window"
@@ -203,11 +205,17 @@ pub fn act(
                     "Expected a window and size within 320x240..4096x3072",
                 ));
             }
+            crate::timeline::pilot(w, cx, &node, "resize", None);
             w.resize(size(px(width), px(height)));
         }
-        Operation::Hover {} => mouse_move(w, cx, position()?, false),
+        Operation::Hover {} => {
+            let p = position()?;
+            crate::timeline::pilot(w, cx, &node, "hover", None);
+            mouse_move(w, cx, p, false);
+        }
         Operation::Scroll { dx, dy } => {
             let p = position()?;
+            crate::timeline::pilot(w, cx, &node, "scroll", None);
             mouse_move(w, cx, p, false);
             w.dispatch_event(
                 PlatformInput::ScrollWheel(ScrollWheelEvent {
@@ -243,6 +251,16 @@ pub fn act(
             } else {
                 None
             };
+            let action = if end.is_some() {
+                "drag"
+            } else if button == MouseButton::Right {
+                "right_click"
+            } else if count == 2 {
+                "double_click"
+            } else {
+                "click"
+            };
+            crate::timeline::pilot(w, cx, &node, action, None);
             mouse_move(w, cx, p, false);
             w.dispatch_event(
                 PlatformInput::MouseDown(MouseDownEvent {

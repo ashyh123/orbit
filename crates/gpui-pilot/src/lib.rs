@@ -12,6 +12,8 @@ pub mod engine;
 pub mod host;
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub mod prompt;
+#[cfg(all(target_os = "macos", feature = "gpui"))]
+pub mod timeline;
 
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub use engine::handle_request;

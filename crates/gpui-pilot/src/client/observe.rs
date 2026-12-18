@@ -65,7 +65,11 @@ impl Session {
             .ok_or_else(|| {
                 PilotError::stale_ref("Take a fresh snapshot before waiting for changes")
             })?;
+        // A successful sample is usable even if the remaining budget cannot
+        // accommodate another round trip. Never suppress an actual I/O error.
+        let mut reserve = Duration::from_millis(20);
         loop {
+            let started = Instant::now();
             let mut public = match self.observe_until(false, None, deadline) {
                 Ok(public) => public,
                 Err(err) => {
@@ -84,15 +88,17 @@ impl Session {
                 || ["layer", "focus", "window", "surface"]
                     .iter()
                     .any(|key| delta.get(key).is_some());
-            // Do not start a final socket read with only microseconds remaining.
+            reserve = reserve.max(started.elapsed().saturating_mul(2));
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let interval = Duration::from_millis(100);
-            if changed || remaining <= Duration::from_millis(20) {
-                public["changed"] = json!(changed);
-                public["diff"] = delta;
-                return Ok(public);
+            if !changed && remaining > reserve {
+                std::thread::sleep(Duration::from_millis(100).min(remaining / 2));
+                if deadline.saturating_duration_since(Instant::now()) > reserve {
+                    continue;
+                }
             }
-            std::thread::sleep(interval.min(remaining / 2));
+            public["changed"] = json!(changed);
+            public["diff"] = delta;
+            return Ok(public);
         }
     }
 }

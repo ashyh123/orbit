@@ -87,7 +87,7 @@ fn differing_from_patched(
         std::env::temp_dir().join(format!("orbit-zed-check-{}-{check}", std::process::id()));
     fs::remove_dir_all(&scratch).ok();
     let made = remake_patched(&scratch, patches, patched, pristine);
-    let differing = made.map(|()| {
+    let differing = made.and_then(|()| {
         let mut differing: Vec<String> = patched
             .iter()
             .filter(|path| fs::read(scratch.join(path)).ok() != fs::read(zed.join(path)).ok())
@@ -95,7 +95,14 @@ fn differing_from_patched(
             .collect();
         differing.sort();
         differing.dedup();
-        differing
+        // Once the bytes match, verify reversibility on the identical scratch
+        // files. A later patch may change context required by an earlier one.
+        if differing.is_empty() {
+            for patch in patches.iter().rev() {
+                apply_patch(&scratch, patch, true)?;
+            }
+        }
+        Ok(differing)
     });
     fs::remove_dir_all(&scratch).ok();
     differing
@@ -121,26 +128,31 @@ fn remake_patched(
         fs::write(file, bytes)?;
     }
     for patch in patches {
-        // Not inside a checkout, and not to be taken for part of one above
-        // it: `git apply` would then skip what is outside "its" folder.
-        cmd::run(
-            Command::new("git")
-                .current_dir(scratch)
-                .env(
-                    "GIT_CEILING_DIRECTORIES",
-                    scratch.parent().unwrap_or(scratch),
-                )
-                .arg("apply")
-                .arg(patch),
-        )
-        .with_context(|| {
-            format!(
-                "{} does not apply to the pinned Zed revision",
-                patch.display()
-            )
-        })?;
+        apply_patch(scratch, patch, false)?;
     }
     Ok(())
+}
+
+fn apply_patch(scratch: &Path, patch: &Path, reverse: bool) -> anyhow::Result<()> {
+    // Keep git from treating the scratch directory as part of a parent checkout.
+    let mut command = Command::new("git");
+    command
+        .current_dir(scratch)
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            scratch.parent().unwrap_or(scratch),
+        )
+        .arg("apply");
+    if reverse {
+        command.arg("--reverse");
+    }
+    cmd::run(command.arg(patch)).with_context(|| {
+        let operation = if reverse { "reverse" } else { "apply" };
+        format!(
+            "cannot {operation} {} in the pinned Zed patch series",
+            patch.display()
+        )
+    })
 }
 
 /// vendor/zed is git-ignored, so the clean-tree check cannot see it, and
@@ -172,14 +184,6 @@ fn check_vendored_zed(root: &Path) -> anyhow::Result<String> {
     let mut texts = Vec::new();
     for patch in &patches {
         texts.push(fs::read_to_string(patch)?);
-        let path = patch.to_string_lossy();
-        vendor_git(&["apply", "--check", "-R", &path]).with_context(|| {
-            format!(
-                "vendor/zed does not have {} applied. Delete vendor/zed and run \
-                 scripts/vendor-gpui.sh",
-                patch.display()
-            )
-        })?;
     }
     for text in &texts {
         patched.extend(patched_files(text));
@@ -469,18 +473,21 @@ mod tests {
              --- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+new\n",
         )
         .unwrap();
-        let patches = [patch];
+        // The second patch requires the first, and changes its context.
+        let second = dir.join("gpui-second.patch");
+        fs::write(
+            &second,
+            "--- a/src/window.rs\n+++ b/src/window.rs\n@@ -1,3 +1,3 @@\n-one\n+1\n 2\n three\n",
+        )
+        .unwrap();
+        let patches = [patch, second];
         let patched = ["src/window.rs", "src/new.rs"];
         let pristine = |path: &str| {
             (path == "src/window.rs").then(|| b"one\ntwo\nthree\nfour\nfive\nsix\n".to_vec())
         };
         let check = || differing_from_patched(&zed, &patches, &patched, pristine).unwrap();
 
-        fs::write(
-            zed.join("src/window.rs"),
-            "one\n2\nthree\nfour\nfive\nsix\n",
-        )
-        .unwrap();
+        fs::write(zed.join("src/window.rs"), "1\n2\nthree\nfour\nfive\nsix\n").unwrap();
         fs::write(zed.join("src/new.rs"), "new\n").unwrap();
         assert!(check().is_empty());
 
@@ -488,7 +495,7 @@ mod tests {
         // patch makes of the pinned one.
         fs::write(
             zed.join("src/window.rs"),
-            "one\n2\nthree\nfour\nfive\nsix\ndebugging\n",
+            "1\n2\nthree\nfour\nfive\nsix\ndebugging\n",
         )
         .unwrap();
         assert_eq!(check(), ["src/window.rs"]);

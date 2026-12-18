@@ -22,6 +22,7 @@
 # in `gpui_apple/build.rs` instead of depending on `gpui` as a build-dependency.
 # patches/gpui-ui-review.patch exposes opt-in local inspection of the
 # painted AccessKit tree and macOS offscreen scene rendering.
+# gpui-ui-timeline.patch extends those same window hooks for live observation.
 set -euo pipefail
 
 ZED_REV=ef075910c99ce2c8fd07da4174e7c3bb71513f35
@@ -33,6 +34,7 @@ PATCHES=(
   "$ROOT/patches/gpui-bare-popups.patch"
   "$ROOT/patches/gpui-apple-shader-path.patch"
   "$ROOT/patches/gpui-ui-review.patch"
+  "$ROOT/patches/gpui-ui-timeline.patch"
 )
 
 if [[ "${1:-}" == "--sync-patches" ]]; then
@@ -42,7 +44,11 @@ if [[ "${1:-}" == "--sync-patches" ]]; then
   fi
   for patch in "${PATCHES[@]}"; do
     name="$(basename "$patch")"
-    if git -C "$DEST" apply --reverse --check "$patch" 2>/dev/null; then
+    # The timeline patch changes the review patch's context in window.rs.
+    # Existing review-only trees can apply just the incremental patch.
+    if [[ "$name" == gpui-ui-review.patch ]] && git -C "$DEST" apply --reverse --check "$ROOT/patches/gpui-ui-timeline.patch" 2>/dev/null; then
+      echo "skip (extended by timeline): $name"
+    elif git -C "$DEST" apply --reverse --check "$patch" 2>/dev/null; then
       echo "skip (already applied): $name"
     else
       git -C "$DEST" apply --check "$patch"

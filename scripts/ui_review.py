@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import datetime
 import json
 from pathlib import Path
@@ -98,9 +98,38 @@ def interact(ui, pages, mode):
     emit({"report": str(ui.out / "report.md")})
 
 
+@contextmanager
+def timeline(binary, socket, out, *, stream=False):
+    """A dedicated read-only connection. Do not mix unsolicited events with action replies."""
+    path = out / "timeline.jsonl"
+    proc = subprocess.Popen([binary, "--socket", socket, "--out", out, "--follow"],
+                            stdin=subprocess.DEVNULL, stdout=None if stream else subprocess.DEVNULL)
+
+    def started():
+        if proc.poll() is not None:
+            raise HarnessError(f"Timeline exited before subscription ({proc.returncode})")
+        return path.is_file() and path.stat().st_size > 0
+
+    try:
+        poll_until(started, bool, label="Pilot timeline subscription")
+        yield proc
+        if proc.poll() is not None and (not stream or proc.returncode):
+            raise HarnessError(f"Timeline stopped ({proc.returncode}). Inspect {path}")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
 def run(args):
     if sys.platform != "darwin" or screen_is_locked():
         raise HarnessError("An unlocked Mac is required")
+    watch = getattr(args, "watch", False)
+    record = getattr(args, "record", False)
     binary = build_pilot()
     run_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     out = ROOT / "target/ui-review" / run_id
@@ -122,6 +151,9 @@ def run(args):
                 *env, "ORBIT_DEV_BACKGROUND", "ORBIT_DEV_AGENT_SOCKET", "ORBIT_DEV_CLI_SOCKET",
             }) or key in ("ORBIT_OSR", "ORBIT_DEBUG_PORT", "ORBIT_CPU_FRAMES", "ORBIT_SKILLS_DIR"):
                 del app.env[key]
+        if watch:
+            app.env.pop("ORBIT_DEV_BACKGROUND", None)
+            app.env["ORBIT_DEV_UI_VISIBLE"] = "1"
         if not args.native:
             app.env["ORBIT_OSR"] = "1"
         with app:
@@ -144,15 +176,22 @@ def run(args):
                         "bundle": str(app.bundle), "mode": mode, "layout": args.layout,
                         "language": args.language, "pages": pages, "live": args.live,
                     }))
-                    if args.check:
-                        from ui_review_checks import check
-                        emit({"run": str(out), "mode": mode, "pages": pages})
-                        try:
-                            check(ui, pages, args, cli)
-                        finally:
-                            emit({"report": str(out / "report.md")})
-                    else:
-                        interact(ui, pages, mode)
+                    if watch:
+                        emit({"run": str(out), "mode": mode, "timeline": str(out / "timeline.jsonl")})
+                        with timeline(binary, app.cli_sock_path, out, stream=True) as reader:
+                            reader.wait()
+                        return
+                    recording = timeline(binary, app.cli_sock_path, out) if record else nullcontext()
+                    with recording:
+                        if args.check:
+                            from ui_review_checks import check
+                            emit({"run": str(out), "mode": mode, "pages": pages})
+                            try:
+                                check(ui, pages, args, cli)
+                            finally:
+                                emit({"report": str(out / "report.md")})
+                        else:
+                            interact(ui, pages, mode)
 
 
 def main():
@@ -164,7 +203,12 @@ def main():
     parser.add_argument("--check", action="store_true", help="Run the native UI contract suite and exit")
     parser.add_argument("--same-title", action="store_true", help="Two different URLs with matching titles")
     parser.add_argument("--live", action="store_true", help="Isolated blank session without local fixtures")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--watch", action="store_true", help="Open a visible, isolated live browser and stream timeline JSONL until Ctrl-C")
+    group.add_argument("--record", action="store_true", help="Record an independent timeline alongside the JSONL review or --check")
     args = parser.parse_args()
+    if args.watch:
+        args.live = True
     if args.live and (args.check or args.same_title):
         parser.error("--live cannot be combined with --check or --same-title")
 

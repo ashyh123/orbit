@@ -38,6 +38,12 @@ pub trait UiReviewHost: Send + Sync + 'static {
         state.clone()
     }
 
+    /// Explicitly opt in non-sensitive business state for persistent timelines.
+    /// Omit URLs, titles, user-entered text, paths and private identifiers.
+    fn timeline_state(&self, _state: &Value) -> Value {
+        serde_json::json!({})
+    }
+
     fn list_windows(&self, cx: &gpui::App) -> Vec<WindowInfo> {
         let Ok(surface) = self.surface(cx) else {
             return Vec::new();

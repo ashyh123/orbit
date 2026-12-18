@@ -1,0 +1,70 @@
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -76,6 +76,10 @@
+     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
+ };
+ pub use prompts::*;
++
++/// Opt-in callback for the local review tool. Some is a platform input before
++/// dispatch, None a completed draw. Programmatic dispatch bypasses on_input.
++pub type UiReviewListener = fn(&Window, Option<&PlatformInput>, &mut App);
+
+ /// Painted geometry in logical window coordinates, scoped to a single frame.
+ pub struct ReviewControl {
+@@ -1226,6 +1230,7 @@
+     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
+     pub(crate) a11y: A11y,
+     background_ui_review: bool,
++    review_listener: Option<UiReviewListener>,
+     pub(crate) review_controls: FxHashMap<accesskit::NodeId, ReviewControl>,
+     pub(crate) review_pointer_hitboxes: FxHashSet<HitboxId>,
+ }
+@@ -1768,7 +1773,12 @@
+             let mut cx = cx.to_async();
+             Box::new(move |event| {
+                 handle
+-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
++                    .update(&mut cx, |_, window, cx| {
++                        if let Some(listener) = window.review_listener {
++                            listener(window, Some(&event), cx);
++                        }
++                        window.dispatch_event(event, cx)
++                    })
+                     .log_err()
+                     .unwrap_or(DispatchEventResult::default())
+             })
+@@ -1922,6 +1932,7 @@
+             review_controls: FxHashMap::default(),
+             review_pointer_hitboxes: FxHashSet::default(),
+             background_ui_review: cx.background_ui_review,
++            review_listener: None,
+             a11y: A11y::new(
+                 a11y_active_flag,
+                 accessibility_force_disabled,
+@@ -3008,6 +3019,9 @@
+             self.debug_frame_overlay.record_frame(draw_duration);
+         }
+
++        if let Some(listener) = self.review_listener {
++            listener(self, None, cx);
++        }
+         // Exit the scope to obtain the arena-clear token this draw owes; the
+         // scope's teardown itself happens in `ElementArenaScope::drop`.
+         arena_scope.exit(&cx.element_arena)
+@@ -6222,8 +6236,15 @@
+         self.a11y.is_active()
+     }
+
++    /// Maintain a live local tree only while this window has a subscriber.
++    pub fn set_ui_review_listener(&mut self, listener: Option<UiReviewListener>) {
++        self.review_listener = listener;
++        self.set_ui_review(listener.is_some());
++    }
++
+     /// Build the local tree independently of the system accessibility adapter.
+     pub fn set_ui_review(&mut self, enabled: bool) {
++        let enabled = enabled || self.review_listener.is_some();
+         if self.a11y.inspecting != enabled {
+             self.a11y.inspecting = enabled;
+             self.review_controls.clear();

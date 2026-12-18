@@ -1640,6 +1640,7 @@ impl BrowserWindow {
                             idx as u64,
                         ))
                         .role(Role::Button)
+                        .aria_label(title.clone())
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -1767,6 +1768,7 @@ impl BrowserWindow {
                         div()
                             .id(ElementId::NamedInteger("recent-record".into(), idx as u64))
                             .role(Role::Button)
+                            .aria_label(title.clone())
                             .flex()
                             .items_center()
                             .gap(px(8.))

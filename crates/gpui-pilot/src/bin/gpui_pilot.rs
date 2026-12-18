@@ -10,6 +10,8 @@ mod unix_cli {
     use std::process::ExitCode;
 
     struct Config {
+        follow: bool,
+        window: Option<u64>,
         socket: Option<PathBuf>,
         method: String,
         out_dir: PathBuf,
@@ -22,6 +24,7 @@ mod unix_cli {
         println!(
             "Usage: gpui-pilot --socket <path> [--method <name>] [--out <dir>] [--mcp | --batch] [--help]\n\
              \n\
+             --follow [--window <id>]   Stream JSONL to stdout and a new timeline in --out\n\
              Options:\n\
              \t--socket <path>   Unix socket exposed by the target GPUI app\n\
              \t--method <name>   JSON-RPC method name (default: dev_verify_ui)\n\
@@ -34,6 +37,8 @@ mod unix_cli {
 
     fn parse_args() -> Result<Config, String> {
         let mut cfg = Config {
+            follow: false,
+            window: None,
             socket: None,
             method: "dev_verify_ui".to_owned(),
             out_dir: PathBuf::from("target/gpui-pilot"),
@@ -46,7 +51,16 @@ mod unix_cli {
             match arg.as_str() {
                 "--help" | "-h" => cfg.help = true,
                 "--mcp" => cfg.mcp_mode = true,
+                "--follow" => cfg.follow = true,
                 "--batch" => cfg.batch = true,
+                "--window" => {
+                    cfg.window = Some(
+                        args.next()
+                            .ok_or("missing window ID")?
+                            .parse()
+                            .map_err(|_| "invalid window ID")?,
+                    )
+                }
                 "--socket" => {
                     let val = args.next().ok_or("missing value for --socket")?;
                     cfg.socket = Some(PathBuf::from(val));
@@ -60,6 +74,9 @@ mod unix_cli {
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
+        }
+        if cfg.follow && (cfg.mcp_mode || cfg.batch) || cfg.window.is_some() && !cfg.follow {
+            return Err("Use --follow [--window <id>] without --mcp or --batch".into());
         }
         if cfg.batch && cfg.mcp_mode {
             return Err("--mcp and --batch are mutually exclusive".into());
@@ -164,6 +181,20 @@ mod unix_cli {
             eprintln!("error: --socket <path> is required (try --help)");
             return ExitCode::from(2);
         };
+        if cfg.follow {
+            return match gpui_pilot::client::follow::follow(
+                &socket,
+                cfg.method,
+                cfg.window,
+                &cfg.out_dir,
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Pilot timeline: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if cfg.mcp_mode {
             let lazy = LazySession::new(socket, cfg.method, cfg.out_dir);
             return run_mcp(lazy);

@@ -114,6 +114,13 @@
 | [BUG-104](#bug-104) | 已修复 | [P2] Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
 | [BUG-105](#bug-105) | 已修复 | [P2] Pilot 把整数坐标与等值的小数坐标判为不同，窗口尺寸断言误报 | `crates/gpui-pilot/src/protocol.rs` | 2026-12-17 |
 | [BUG-106](#bug-106) | 已修复 | [P2] 首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
+| [BUG-107](#bug-107) | 已修复 | [P2] 侧栏“最近记录”与原生新标签页（`orbit://newtab`）按钮缺少 `.aria_label(...)`，语义树中 `name` 全为空 | `app/src/browser/sidebar.rs`、`app/src/browser/ntp.rs` | 2026-12-17 |
+| [BUG-108](#bug-108) | 已修复 | [P2] `gpui-pilot` 的 `ui.scroll` 无法滚动 OSR 网页正文视口（未暴露网页区域命中节点且不支持坐标滚动） | `crates/gpui-cef/src/platform/cef/mod.rs` | 2026-12-17 |
+| [BUG-109](#bug-109) | 已修复 | [P2] OSR 模式下按 `pagedown` / `pageup` / `home` / `end` 无法滚动网页，`key_down_event` 误将键名首字母填入 `unmodified_character` | `crates/gpui-cef/src/platform/cef/{input,mod}.rs` | 2026-12-17 |
+| [BUG-110](#bug-110) | 已修复 | [P2] 窄窗口（`480×600`）展开侧栏时地址栏被压窄至约 `40px`，网址不可见且站点设置图标溢出叠压右边框 | `app/src/browser/toolbar.rs` | 2026-12-17 |
+| [BUG-111](#bug-111) | 已修复 | [P3] 侧栏底部 `+` 按钮（`sidebar-space-add`）图标/ID 与语义标签（“空间概览”）及点击行为不一致 | `app/src/browser/spaces.rs` | 2026-12-17 |
+| [BUG-112](#bug-112) | 已修复 | [P2] Pilot 钉选窗口在连接存活期间关闭时静默回退到主窗口，未返回文档承诺的 `selection_required: true` | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
+| [BUG-113](#bug-113) | 已修复 | [P2] Pilot 等待静止界面变化时，临近截止仍发起读取导致断连 | `crates/gpui-pilot/src/client/observe.rs` | 2026-12-18 |
 
 ---
 
@@ -1289,3 +1296,79 @@
 - **根因** `5b6e330` 将 `Webview::find` 的第 4 个参数 `find_next` 在新词首次查找时设为 `0`（`false`）。在 CEF 158（Chromium 8127）中该参数对应 `FindTabHelper::StartFinding(..., find_match = findNext)`，传 `0` 仅统计匹配总数而不激活任何命中项，导致首次查找返回 `0/N` 且跳过 `on_find_result` 的屏外居中滚动。
 - **修复** `Webview::find` 始终向 `host.find` 传入 `1`（`find_match = true`），同时继续通过 `PageState::begin_find` 重置 `last_find_scrolled` 以便每次新词查找与步进都能触发首处激活与屏外滚动。
 - **验证** `cargo test -p gpui-cef`（205 unit + 1 doc-test 全过）、`just ui-review --check`（49/49 assertions）以及真实 OSR 实例 5 场景实机验证通过：首搜 `"Kansai International Airport"` 直接 `3/1` 并滚动到 `scrollY=3028.0`；`Enter` 步进 `3/2`（`scrollY=8046.0`）；`Shift+Enter` 回退 `3/1`（`scrollY=3028.0`）；换词 `"Osaka Castle"` 直接 `2/1`（`scrollY=4337.0`）；无匹配词返回 `0/0`。
+
+---
+
+<a id="bug-107"></a>
+## BUG-107　侧栏“最近记录”与原生新标签页（`orbit://newtab`）按钮缺少 `.aria_label(...)`，语义树中 `name` 全为空
+
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `app/src/browser/sidebar.rs`、`app/src/browser/ntp.rs`
+- **根因**：`render_recent_records`、`render_task_history` 与 `ntp.rs` 内 13 处 `Role::Button` 控件未设置 `.aria_label(...)`，GPUI AccessKit 节点不会从子文本 `div` 自动聚合标签，导致语义树 `name` 为 `""`。
+- **修复**：为 `recent-record-{idx}`、`task-history-item-{idx}` 及 `ntp.rs` 全部交互按钮补齐 `.aria_label(...)` 与 `ntp_theme_label`/`shortcut_action_label` 辅助函数。
+- **验证**：`cargo test -p orbit-browser --bin orbit-browser -- sidebar ntp`（含 `ntp_aria_label_helpers_return_non_empty_labels`）及真机 OSR 实测通过（`recent-record-0` 返回 `"Example Domain"` 且可按名点击打开；`orbit://newtab` 6 个原生 `ntp-*` 按钮均返回非空中文语义名）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
+
+---
+
+<a id="bug-108"></a>
+## BUG-108　`gpui-pilot` 的 `ui.scroll` 无法滚动 OSR 网页正文视口
+
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `crates/gpui-cef/src/platform/cef/mod.rs`
+- **根因**：OSR `Webview::render` 根 `div()` 未赋予唯一 `ElementId` 与 `Role::Document`，`snapshot().nodes` 中无网页视口可命中节点（`window` 的 `hit: false`），导致 `ui.scroll` 报 `bad_request: Control has no exposed hit target`。
+- **修复**：在 `Webview::render` 根 `div()` 上添加 `ElementId::NamedInteger("page-viewport".into(), cx.entity_id().as_u64())`、`.role(gpui::Role::Document)` 与 `.aria_label("Web page")`，挂载 `on_scroll_wheel` 暴露命中区域。
+- **验证**：`just ui-review --check` 及真机 OSR 实测通过（`find({"role": "Document"})` 命中 `hit: true`，`ui.scroll({"role": "Document"}, 0, -400)` 返回 `ok: true` 且 `page_scroll_offset[1]` 滚至 `800.0`）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
+
+---
+
+<a id="bug-109"></a>
+## BUG-109　OSR 模式下按 `pagedown` / `pageup` / `home` / `end` 无法滚动网页
+
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `crates/gpui-cef/src/platform/cef/input.rs`
+- **根因**：`key_down_event` 与 `key_up_event` 直接用 `first_utf16(&keystroke.key)` 填充 `unmodified_character`，把 `"pagedown"`/`"pageup"`/`"home"`/`"end"` 等命名非打印键的首字母 ASCII（`'p'`/`'h'`/`'e'`）传给了 CEF。
+- **修复**：新增 `named_key_char` 映射 macOS AppKit/Chromium 功能键 UTF-16 码位（`0xF72C`/`0xF72D`/`0xF729`/`0xF72B` 等），并通过 `build_key_event` 仅对单字符键回退 `first_utf16`，其余非打印命名键返回 `0`。
+- **验证**：`cargo test -p gpui-cef`（206 unit + 1 doc-test 全过，含 `navigation_keys_use_function_key_codepoints_instead_of_first_letter`）及真机 OSR `quotes.toscrape.com` 实测通过（`pagedown`→`1564.0`、`end`→`2203.0`、`pageup`→`639.0`、`home`→`0.0`）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
+
+---
+
+<a id="bug-110"></a>
+## BUG-110　窄窗口（`480×600`）展开侧栏时地址栏被压窄至约 `40px`，网址不可见且站点设置图标溢出叠压右边框
+
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `app/src/browser/toolbar.rs`
+- **根因**：`render_address_bar` 中的 `#address` 未设置 `.overflow_hidden()` 且无窄宽退让策略，在 `480×600` 展开侧栏时固定内边距与 `#site-info` 溢出并叠压右边框。
+- **修复**：为 `#address` 增加 `.overflow_hidden()`，并新增 `show_site_info_in_address(width: f32) -> bool` 在实测宽度 `< 140.` 时隐藏 `#site-info`、收紧左右内边距与间距。
+- **验证**：`cargo test -p orbit-browser --bin orbit-browser -- toolbar`（含 `site_info_hides_only_at_measured_narrow_address_widths`）及真机 `480×600` 实测截图确认无重叠裁切。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
+
+---
+
+<a id="bug-111"></a>
+## BUG-111　侧栏底部 `+` 按钮（`sidebar-space-add`）图标/ID 与语义标签（“空间概览”）及点击行为不一致
+
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `app/src/browser/spaces.rs`
+- **根因**：`sidebar-space-add` 渲染 `+` 号图标，但 `.aria_label` 错标为 `空间概览` / `Spaces Overview` 且点击调用 `toggle_spaces_overview`。
+- **修复**：将 `sidebar-space-add` 的 `.aria_label` 改为 `t("新建空间", "New Space")`，点击改为调用 `this.open_space_dialog(false, true, window, cx)`。
+- **验证**：真机双语（中/英）实测通过：`sidebar-space-add` 语义名分别为 `"新建空间"` / `"New Space"`，点击后进入 `layer: "space_dialog"`。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
+
+---
+
+<a id="bug-112"></a>
+## BUG-112　Pilot 钉选窗口在连接存活期间关闭时静默回退到主窗口，未返回文档承诺的 `selection_required: true`
+
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `crates/gpui-pilot/src/client.rs`、`crates/gpui-pilot/tests/wire_faults.rs`、`crates/gpui-pilot/README.md`、`docs/ui-review.zh-CN.md`
+- **根因**：`Session::windows` 未核对已钉选的 `selected_window` 是否仍在列表中，且 `Session::observe_until` 仅在断线时设置 `selection_required`，外部关闭钉选窗口时未触发强制重选。
+- **修复**：在 `Session::windows` 与 `Session::observe_until` 发现已钉选窗口从 `list_windows` 消失时立即清空 `selected_window`/`frame` 并置位 `selection_required = true`（保留动作自身关闭窗口时返回 `window_closed` 的契约），同步更新 README 与中文文档。
+- **验证**：`cargo test -p gpui-pilot --no-default-features`（44 passed，含新增 `external_pinned_window_close_requires_explicit_reselection_via_windows` 与 `observe_externally_closed_pinned_window_sets_selection_required`）及 `python3 -m unittest scripts/test_ui_review.py`（16 passed）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
+
+---
+
+<a id="bug-113"></a>
+## BUG-113　Pilot 等待静止界面变化时，临近截止仍发起读取导致断连
+
+- **状态** `已修复` · P2 · 2026-12-18 · `crates/gpui-pilot/src/client/observe.rs`
+- **根因** 在 `0f4e658` 上，`snapshot(since)` 休眠前检查剩余预算，醒来后直接发起下一次读取。隔离 Sedna OSR 空白页上设置 600 ms 等待，每次只读回复最少经过 60 ms 才转发。已有 4 次有效采样，仍在只剩 11–18 ms 时发起第 5 次读取，导致连接被作废。运行 `20261218-171516-754366` 的限速组 4/4 断连，直接转发组 0/4 断连。
+- **修复** 预留至少 20 ms 或本轮最长读取耗时的两倍，休眠后重新检查。预算不足就返回最近一次完整采样和可继续使用的版本。真实传输失败仍作废连接，避免 [BUG-103](#bug-103) 的迟到回复污染下次操作。
+- **验证** 新增 `tests/wire_faults.rs::slow_idle_watch_keeps_connection_and_returns_reusable_revision`，复核无变化、复用版本和后续变化。实机 `20261218-173357-628574/latency.jsonl` 复跑同一延迟序列，两组均 4/4 正常。另一次直连 `20261218-173403-215123/idle.jsonl` 的 12 次等待全部正常。受控延迟用于复现，不能据此估计日常发生率。
