@@ -574,6 +574,7 @@ impl BrowserWindow {
                     div()
                         .id(ElementId::NamedInteger("ntp-bookmark".into(), tab_id))
                         .role(Role::Button)
+                        .aria_label(label.clone())
                         .h(px(24.))
                         .max_w(px(140.))
                         .px(px(8.))
@@ -604,6 +605,7 @@ impl BrowserWindow {
             div()
                 .id(id)
                 .role(Role::Button)
+                .aria_label(label)
                 .px(px(10.))
                 .py(px(5.))
                 .rounded(px(8.))
@@ -836,6 +838,7 @@ impl BrowserWindow {
                             div()
                                 .id(ElementId::NamedInteger("ntp-suggest".into(), idx as u64))
                                 .role(Role::Button)
+                                .aria_label(item.title.clone())
                                 .w_full()
                                 .px(px(14.))
                                 .py(px(8.))
@@ -964,8 +967,15 @@ impl BrowserWindow {
                             .opacity(0.)
                             .group_hover(group_name, |s| s.opacity(1.))
                             .child(
-                                shortcut_action_button("ntp-shortcut-edit", idx, "pencil", cx)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                shortcut_action_button(
+                                    "ntp-shortcut-edit",
+                                    idx,
+                                    "pencil",
+                                    shortcut_action_label(true, &shortcut.name),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.open_ntp_shortcut_modal(
                                             tab_id,
@@ -975,14 +985,23 @@ impl BrowserWindow {
                                             window,
                                             cx,
                                         );
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                shortcut_action_button("ntp-shortcut-remove", idx, "x", cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                shortcut_action_button(
+                                    "ntp-shortcut-remove",
+                                    idx,
+                                    "x",
+                                    shortcut_action_label(false, &shortcut.name),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.remove_ntp_shortcut(&remove_shortcut, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .into_any_element()
@@ -998,6 +1017,7 @@ impl BrowserWindow {
                     ))
                     .group("ntp-shortcut-add")
                     .role(Role::Button)
+                    .aria_label(t("添加快捷方式", "Add shortcut"))
                     .w(px(104.))
                     .py(px(10.))
                     .px(px(6.))
@@ -1142,6 +1162,7 @@ impl BrowserWindow {
                 div()
                     .id(ElementId::NamedInteger("ntp-resume-row".into(), idx as u64))
                     .role(Role::Button)
+                    .aria_label(title.clone())
                     .w_full()
                     .px(px(8.))
                     .py(px(6.))
@@ -1199,6 +1220,7 @@ impl BrowserWindow {
                 format!("ntp-customize-pill-{}", tab_id.id_suffix()).into(),
             ))
             .role(Role::Button)
+            .aria_label(t("自定义", "Customize"))
             .occlude()
             .absolute()
             .bottom(px(20.))
@@ -1257,6 +1279,7 @@ impl BrowserWindow {
             div()
                 .id(id)
                 .role(Role::Button)
+                .aria_label(label)
                 .w_full()
                 .px(px(10.))
                 .py(px(8.))
@@ -1330,6 +1353,7 @@ impl BrowserWindow {
                                 format!("ntp-customize-close-{id_suffix}").into(),
                             ))
                             .role(Role::Button)
+                            .aria_label(t("关闭自定义面板", "Close customize panel"))
                             .size(px(24.))
                             .rounded_full()
                             .flex()
@@ -1372,6 +1396,7 @@ impl BrowserWindow {
                                             idx as u64,
                                         ))
                                         .role(Role::Button)
+                                        .aria_label(ntp_theme_label(theme))
                                         .size(px(32.))
                                         .rounded_full()
                                         .bg(rgba(theme.swatch_bg()))
@@ -1416,6 +1441,7 @@ impl BrowserWindow {
                                 div()
                                     .id(id)
                                     .role(Role::Button)
+                                    .aria_label(label)
                                     .flex_1()
                                     .py(px(6.))
                                     .rounded(px(8.))
@@ -1626,6 +1652,7 @@ impl BrowserWindow {
                                         format!("ntp-modal-cancel-{id_suffix}").into(),
                                     ))
                                     .role(Role::Button)
+                                    .aria_label(t("取消", "Cancel"))
                                     .px(px(14.))
                                     .py(px(6.))
                                     .rounded(px(8.))
@@ -1647,6 +1674,7 @@ impl BrowserWindow {
                                         format!("ntp-modal-done-{id_suffix}").into(),
                                     ))
                                     .role(Role::Button)
+                                    .aria_label(t("完成", "Done"))
                                     .px(px(14.))
                                     .py(px(6.))
                                     .rounded(px(8.))
@@ -1666,15 +1694,48 @@ impl BrowserWindow {
     }
 }
 
+fn ntp_theme_label(theme: NtpTheme) -> &'static str {
+    match theme {
+        NtpTheme::Charcoal => t("炭灰", "Charcoal"),
+        NtpTheme::Oled => t("纯黑", "OLED"),
+        NtpTheme::Indigo => t("靛蓝", "Indigo"),
+        NtpTheme::Forest => t("森绿", "Forest"),
+        NtpTheme::Rose => t("玫红", "Rose"),
+    }
+}
+
+fn shortcut_action_label(edit: bool, name: &str) -> String {
+    let trimmed = name.trim();
+    if edit {
+        if trimmed.is_empty() {
+            t("编辑快捷方式", "Edit shortcut").to_string()
+        } else {
+            tf(
+                || format!("编辑快捷方式 {trimmed}"),
+                || format!("Edit shortcut {trimmed}"),
+            )
+        }
+    } else if trimmed.is_empty() {
+        t("移除快捷方式", "Remove shortcut").to_string()
+    } else {
+        tf(
+            || format!("移除快捷方式 {trimmed}"),
+            || format!("Remove shortcut {trimmed}"),
+        )
+    }
+}
+
 fn shortcut_action_button(
     id_prefix: &'static str,
     idx: usize,
     icon_name: &'static str,
+    label: impl Into<SharedString>,
     cx: &mut Context<BrowserWindow>,
 ) -> Stateful<Div> {
     div()
         .id(ElementId::NamedInteger(id_prefix.into(), idx as u64))
         .role(Role::Button)
+        .aria_label(label)
         .size(px(20.))
         .rounded_full()
         .bg(rgba(colors().menu))
@@ -2087,6 +2148,17 @@ mod tests {
             ntp_logo_ui_state(NtpLogo::Sedna, "Bing"),
             (NtpLogo::Sedna, false)
         );
+    }
+
+    #[test]
+    fn ntp_aria_label_helpers_return_non_empty_labels() {
+        for &theme in NtpTheme::ALL {
+            assert!(!ntp_theme_label(theme).trim().is_empty());
+        }
+        assert!(!shortcut_action_label(true, "GitHub").trim().is_empty());
+        assert!(!shortcut_action_label(false, "GitHub").trim().is_empty());
+        assert!(!shortcut_action_label(true, "   ").trim().is_empty());
+        assert!(!shortcut_action_label(false, "").trim().is_empty());
     }
 }
 

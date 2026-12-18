@@ -142,7 +142,8 @@ use gpui::{
     Element, ElementId, Focusable, GlobalElementId, Hitbox, HitboxBehavior, ImageSource,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Render, ScrollDelta, ScrollWheelEvent, Style, Styled, StyledImage, Window,
+    Render, ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement, Style, Styled, StyledImage,
+    Window,
 };
 
 use self::shared::{Frame, Shared};
@@ -2199,6 +2200,12 @@ impl Focusable for Webview {
 impl Render for Webview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id(ElementId::NamedInteger(
+                "page-viewport".into(),
+                cx.entity_id().as_u64(),
+            ))
+            .role(gpui::Role::Document)
+            .aria_label("Web page")
             .track_focus(&self.focus_handle)
             .key_context("Webview")
             .size_full()

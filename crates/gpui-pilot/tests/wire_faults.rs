@@ -740,3 +740,132 @@ fn snapshot_since_preserves_baseline_on_ready_false_timeout_and_select_window_in
     drop(session);
     server.join().unwrap();
 }
+
+fn spawn_external_close_server(
+    host: Host,
+    window_2_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    thread::spawn(move || {
+        let mut peer = host.handshake();
+        let mut tick = 0_u64;
+        loop {
+            let mut line = String::new();
+            if peer.0.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["params"]["op"].as_str().unwrap() {
+                "list_windows" => {
+                    let windows = if window_2_open.load(AtomicOrdering::Acquire) {
+                        json!([{"window": 1, "kind": "browser"}, {"window": 2, "kind": "settings"}])
+                    } else {
+                        json!([{"window": 1, "kind": "browser"}])
+                    };
+                    peer.reply(&req, json!({ "windows": windows }));
+                }
+                "observe" => {
+                    tick += 1;
+                    let target_win = req["params"].get("window").and_then(Value::as_u64);
+                    if target_win == Some(2) && !window_2_open.load(AtomicOrdering::Acquire) {
+                        writeln!(
+                            peer.0.get_mut(),
+                            "{}",
+                            json!({"id": req["id"], "error": {"code": "stale_ref", "message": "Window 2 not found"}})
+                        )
+                        .unwrap();
+                    } else {
+                        let mut view = frame();
+                        view["window"] = json!(target_win.unwrap_or(1));
+                        view["frame"] = json!(tick);
+                        peer.reply(&req, view);
+                    }
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+    })
+}
+
+#[test]
+fn external_pinned_window_close_requires_explicit_reselection_via_windows() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let window_2_open = Arc::new(AtomicBool::new(true));
+    let server = spawn_external_close_server(host, Arc::clone(&window_2_open));
+
+    let selected = session.request(json!({"op":"select_window","window":2}));
+    assert_eq!(selected["ok"], true);
+    assert_eq!(selected["selected_window"], 2);
+
+    // Pinned window disappears externally while the socket stays connected.
+    window_2_open.store(false, AtomicOrdering::Release);
+
+    let listing = session.request(json!({"op":"windows"}));
+    assert_eq!(listing["ok"], true);
+    assert_eq!(listing["selected_window"], Value::Null);
+    assert_eq!(listing["selection_required"], true);
+
+    let blocked = session.request(json!({"op":"snapshot"}));
+    assert_eq!(blocked["ok"], false);
+    assert_eq!(blocked["code"], "stale_ref");
+
+    let reselected = session.request(json!({"op":"select_window","window":null}));
+    assert_eq!(reselected["ok"], true);
+    assert_eq!(reselected["selected_window"], Value::Null);
+    assert_eq!(reselected["window"], 1);
+
+    let recovered = session.request(json!({"op":"snapshot"}));
+    assert_eq!(recovered["ok"], true);
+    assert_eq!(recovered["window"], 1);
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn observe_externally_closed_pinned_window_sets_selection_required() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let window_2_open = Arc::new(AtomicBool::new(true));
+    let server = spawn_external_close_server(host, Arc::clone(&window_2_open));
+
+    let selected = session.request(json!({"op":"select_window","window":2}));
+    assert_eq!(selected["ok"], true);
+    assert_eq!(selected["selected_window"], 2);
+
+    // Pinned window disappears externally; next operation is snapshot (observe) before windows().
+    window_2_open.store(false, AtomicOrdering::Release);
+
+    let snap_err = session.request(json!({"op":"snapshot"}));
+    assert_eq!(snap_err["ok"], false);
+    assert_eq!(snap_err["code"], "stale_ref");
+
+    let listing = session.request(json!({"op":"windows"}));
+    assert_eq!(listing["ok"], true);
+    assert_eq!(listing["selected_window"], Value::Null);
+    assert_eq!(listing["selection_required"], true);
+
+    let still_blocked = session.request(json!({"op":"snapshot"}));
+    assert_eq!(still_blocked["ok"], false);
+    assert_eq!(still_blocked["code"], "stale_ref");
+
+    let reselected = session.request(json!({"op":"select_window","window":1}));
+    assert_eq!(reselected["ok"], true);
+    assert_eq!(reselected["selected_window"], 1);
+    assert_eq!(reselected["window"], 1);
+
+    drop(session);
+    server.join().unwrap();
+}

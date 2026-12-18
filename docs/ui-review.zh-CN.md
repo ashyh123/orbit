@@ -93,7 +93,7 @@ just ui-review --bundle "target/preview/Sedna Preview.app"
 - `ui.wait_for` 按选择器轮询等待控件达到指定状态，支持 `target`（选择器对象，不接受快照 `ref`）、`state`（`visible`、`hidden`、`focused`、`enabled`、`disabled`、`hit`，默认 `visible`）和 `timeout`（默认 5 秒，最多 60 秒），返回匹配到的节点列表。
 - `ui.windows` 列出宿主通过 `UiReviewHost::list_windows` 暴露的可用窗口并返回当前 `selected_window`。`ui.select_window` 接受可选整数 `window`（或 `null` 重置回主窗口），校验窗口存在后切换后续 `observe` / 操作的目标窗口（经 `UiReviewHost::surface_for_window` 解析），并清空旧帧重新观察。
 - `settle()` 稳定性判定覆盖窗口 ID、`surface`、`layer`、`focus`、`state` 以及各节点的 `(key, token, bounds, focused)`，即使控件位置尺寸未变，也会等待令牌或状态稳定。
-- 读写超时、截断、回复编号或结构不符会作废连接与引用并返回 `disconnected`。下一条命令才重连。若固定过窗口，`windows` 会返回 `selection_required:true`，用 `select_window` 重新指定窗口或明确传 `null`。
+- 读写超时、截断、回复编号或结构不符会作废连接与引用并返回 `disconnected`。下一条命令才重连。若通过操作关闭了固定窗口，响应会报告 `window_closed` 并清空 `selected_window`；若固定窗口在外部消失或重连后丢失，`windows` 会报告 `selection_required:true`，需用 `select_window` 明确重新指定窗口或传 `null`。
 - `ui.screenshot` 保存 PNG 和快照。`ui.note` 接受 `kind`（`task`、`friction`、`defect`、`unverified`）、`text` 和可选 `priority`（P0–P3）。每步写入 `target/ui-review/<run-id>/`，包含 `report.md`、`steps.json`、`run.json`、截图及浏览器日志。退出发 `quit` 或 EOF。交互过程中错误会返回 `ok:false`，可继续探索。脚本验收请用下列命令，失败返回非零。
 
 ```sh

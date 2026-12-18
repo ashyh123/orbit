@@ -78,16 +78,19 @@ fn new_key_event(type_: KeyEventType, modifier_flags: u32) -> KeyEvent {
     }
 }
 
-/// The physical key press.
-///
-pub(crate) fn key_down_event(keystroke: &gpui::Keystroke) -> KeyEvent {
+fn build_key_event(type_: KeyEventType, keystroke: &gpui::Keystroke) -> KeyEvent {
     let vk = windows_key_code(&keystroke.key);
-    let mut event = new_key_event(KeyEventType::RAWKEYDOWN, modifiers(&keystroke.modifiers));
+    let mut event = new_key_event(type_, modifiers(&keystroke.modifiers));
     event.windows_key_code = vk;
     event.native_key_code = native_key_code(&keystroke.key, vk);
-    event.character = first_utf16(keystroke.key_char.as_deref().unwrap_or_default());
-    event.unmodified_character = first_utf16(&keystroke.key);
+    event.character = key_character(keystroke);
+    event.unmodified_character = unmodified_key_char(&keystroke.key);
     event
+}
+
+/// The physical key press.
+pub(crate) fn key_down_event(keystroke: &gpui::Keystroke) -> KeyEvent {
+    build_key_event(KeyEventType::RAWKEYDOWN, keystroke)
 }
 
 /// Whether a key should wait for AppKit to resolve it as committed text.
@@ -131,13 +134,58 @@ pub(crate) fn text_events(text: &str) -> Vec<KeyEvent> {
 
 /// The matching key release event.
 pub(crate) fn key_up_event(keystroke: &gpui::Keystroke) -> KeyEvent {
-    let vk = windows_key_code(&keystroke.key);
-    let mut event = new_key_event(KeyEventType::KEYUP, modifiers(&keystroke.modifiers));
-    event.windows_key_code = vk;
-    event.native_key_code = native_key_code(&keystroke.key, vk);
-    event.character = first_utf16(keystroke.key_char.as_deref().unwrap_or_default());
-    event.unmodified_character = first_utf16(&keystroke.key);
-    event
+    build_key_event(KeyEventType::KEYUP, keystroke)
+}
+
+fn key_character(keystroke: &gpui::Keystroke) -> u16 {
+    match keystroke.key_char.as_deref() {
+        Some(text) => first_utf16(text),
+        None => named_key_char(&keystroke.key).unwrap_or(0),
+    }
+}
+
+fn unmodified_key_char(key: &str) -> u16 {
+    if let Some(ch) = named_key_char(key) {
+        return ch;
+    }
+    if key.chars().count() == 1 {
+        first_utf16(key)
+    } else {
+        0
+    }
+}
+
+/// macOS AppKit / Chromium UTF-16 character codes for named non-printable keys.
+fn named_key_char(key: &str) -> Option<u16> {
+    match key {
+        "up" => Some(0xF700),
+        "down" => Some(0xF701),
+        "left" => Some(0xF702),
+        "right" => Some(0xF703),
+        "f1" => Some(0xF704),
+        "f2" => Some(0xF705),
+        "f3" => Some(0xF706),
+        "f4" => Some(0xF707),
+        "f5" => Some(0xF708),
+        "f6" => Some(0xF709),
+        "f7" => Some(0xF70A),
+        "f8" => Some(0xF70B),
+        "f9" => Some(0xF70C),
+        "f10" => Some(0xF70D),
+        "f11" => Some(0xF70E),
+        "f12" => Some(0xF70F),
+        "delete" => Some(0xF728),
+        "home" => Some(0xF729),
+        "end" => Some(0xF72B),
+        "pageup" => Some(0xF72C),
+        "pagedown" => Some(0xF72D),
+        "enter" => Some(0x0D),
+        "tab" => Some(0x09),
+        "backspace" => Some(0x08),
+        "escape" => Some(0x1B),
+        "space" => Some(0x20),
+        _ => None,
+    }
 }
 
 fn first_utf16(text: &str) -> u16 {
@@ -708,6 +756,41 @@ mod tests {
     fn keys_without_text_still_reach_the_page() {
         let event = key_down_event(&keystroke("left", None, Modifiers::default()));
         assert_eq!(event.windows_key_code, 0x25);
+        assert_eq!(event.native_key_code, 123);
+        assert_eq!(event.character, 0xF702);
+        assert_eq!(event.unmodified_character, 0xF702);
+    }
+
+    #[test]
+    fn navigation_keys_use_function_key_codepoints_instead_of_first_letter() {
+        let cases = [
+            ("pagedown", 0x22, 121, 0xF72D_u16, b'p' as u16),
+            ("pageup", 0x21, 116, 0xF72C_u16, b'p' as u16),
+            ("home", 0x24, 115, 0xF729_u16, b'h' as u16),
+            ("end", 0x23, 119, 0xF72B_u16, b'e' as u16),
+            ("left", 0x25, 123, 0xF702_u16, b'l' as u16),
+            ("right", 0x27, 124, 0xF703_u16, b'r' as u16),
+            ("up", 0x26, 126, 0xF700_u16, b'u' as u16),
+            ("down", 0x28, 125, 0xF701_u16, b'd' as u16),
+        ];
+
+        for (key, expected_vk, expected_native, expected_char, forbidden_ascii) in cases {
+            for event in [
+                key_down_event(&keystroke(key, None, Modifiers::default())),
+                key_up_event(&keystroke(key, None, Modifiers::default())),
+            ] {
+                assert_eq!(event.windows_key_code, expected_vk, "{key}");
+                assert_eq!(event.native_key_code, expected_native, "{key}");
+                assert_eq!(event.character, expected_char, "{key}");
+                assert_eq!(event.unmodified_character, expected_char, "{key}");
+                assert_ne!(event.unmodified_character, forbidden_ascii, "{key}");
+            }
+        }
+
+        // Unknown multi-character key names must not emit their first ASCII byte.
+        let unknown = key_down_event(&keystroke("unknownkey", None, Modifiers::default()));
+        assert_eq!(unknown.character, 0);
+        assert_eq!(unknown.unmodified_character, 0);
     }
 
     #[test]

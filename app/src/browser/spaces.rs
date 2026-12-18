@@ -1098,7 +1098,7 @@ impl BrowserWindow {
                     div()
                         .id("sidebar-space-add")
                         .role(Role::Button)
-                        .aria_label(t("空间概览", "Spaces Overview"))
+                        .aria_label(t("新建空间", "New Space"))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1108,7 +1108,7 @@ impl BrowserWindow {
                         .cursor_pointer()
                         .hover(|style| style.bg(rgba(colors().glass_hover)))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_spaces_overview(window, cx);
+                            this.open_space_dialog(false, true, window, cx);
                         }))
                         .child(icon("plus", rgba(colors().text_dim))),
                 )

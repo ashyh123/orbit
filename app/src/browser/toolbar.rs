@@ -561,6 +561,8 @@ impl BrowserWindow {
             crate::extensions::display_url(&raw_url)
         };
         let empty = url.is_empty();
+        let show_site_info =
+            show_site_info_in_address(f32::from(self.address_bar_bounds.get().size.width));
         let address_bounds = self.address_bar_bounds.clone();
         let locate = canvas(
             move |bounds, _, _| address_bounds.set(bounds),
@@ -573,6 +575,7 @@ impl BrowserWindow {
         div()
             .id("address")
             .relative()
+            .overflow_hidden()
             .role(Role::Button)
             .aria_label(if empty {
                 SharedString::from(t("搜索或输入网址", "Search or enter address"))
@@ -584,9 +587,9 @@ impl BrowserWindow {
             .flex_1()
             .min_w_0()
             .items_center()
-            .gap(px(8.))
+            .gap(px(if show_site_info { 8. } else { 4. }))
             .h(px(32.))
-            .pl(px(12.))
+            .pl(px(if show_site_info { 12. } else { 8. }))
             .pr(px(8.))
             .rounded(px(CONTROL_RADIUS))
             .bg(rgba(field_bg()))
@@ -602,7 +605,10 @@ impl BrowserWindow {
                 pill.child(icon("search", rgba(colors().text_dim)))
             })
             .child(div().flex_1().min_w_0().child(Self::render_url(&url)))
-            .children(self.render_site_info_button(cx).filter(|_| !empty))
+            .children(
+                self.render_site_info_button(cx)
+                    .filter(|_| !empty && show_site_info),
+            )
     }
 
     pub(super) fn toolbar_button(
@@ -799,5 +805,23 @@ impl BrowserWindow {
                         |toast, delta| toast.opacity(delta).mt(px(8. * (1. - delta))),
                     ),
             )
+    }
+}
+
+pub(super) fn show_site_info_in_address(width: f32) -> bool {
+    !(width > 0. && width < 140.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show_site_info_in_address;
+
+    #[test]
+    fn site_info_hides_only_at_measured_narrow_address_widths() {
+        assert!(!show_site_info_in_address(40.0));
+        assert!(!show_site_info_in_address(100.0));
+        assert!(show_site_info_in_address(200.0));
+        assert!(show_site_info_in_address(800.0));
+        assert!(show_site_info_in_address(0.0));
     }
 }
