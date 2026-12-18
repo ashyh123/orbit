@@ -114,12 +114,12 @@
 | [BUG-104](#bug-104) | 已修复 | [P2] Pilot 后台实例页内查找更新匹配序号，正文未滚到屏外命中位置 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
 | [BUG-105](#bug-105) | 已修复 | [P2] Pilot 把整数坐标与等值的小数坐标判为不同，窗口尺寸断言误报 | `crates/gpui-pilot/src/protocol.rs` | 2026-12-17 |
 | [BUG-106](#bug-106) | 已修复 | [P2] 首次页内查找结束后显示 0/N，需要额外按 Enter 才定位第一处 | `crates/gpui-cef/src/platform/cef/{mod,page}.rs` | 2026-12-17 |
-| [BUG-107](#bug-107) | 待修复 | [P2] 侧栏“最近记录”与原生新标签页（`orbit://newtab`）按钮缺少 `.aria_label(...)`，语义树中 `name` 全为空 | `app/src/browser/sidebar.rs`、`app/src/browser/ntp.rs` | 2026-12-17 |
-| [BUG-108](#bug-108) | 待修复 | [P2] `gpui-pilot` 的 `ui.scroll` 无法滚动 OSR 网页正文视口（未暴露网页区域命中节点且不支持坐标滚动） | `crates/gpui-pilot/src/{engine,protocol}.rs`、`crates/gpui-cef/src/platform/cef/mod.rs` | 2026-12-17 |
-| [BUG-109](#bug-109) | 待修复 | [P2] OSR 模式下按 `pagedown` / `pageup` / `home` / `end` 无法滚动网页，`key_down_event` 误将键名首字母填入 `unmodified_character` | `crates/gpui-cef/src/platform/cef/{input,mod}.rs` | 2026-12-17 |
-| [BUG-110](#bug-110) | 待修复 | [P2] 窄窗口（`480×600`）展开侧栏时地址栏被压窄至约 `40px`，网址不可见且站点设置图标溢出叠压右边框 | `app/src/browser/toolbar.rs`、`app/src/browser/sidebar.rs` | 2026-12-17 |
-| [BUG-111](#bug-111) | 待修复 | [P3] 侧栏底部 `+` 按钮（`sidebar-space-add`）图标/ID 与语义标签（“空间概览”）及点击行为不一致 | `app/src/browser/spaces.rs` | 2026-12-17 |
-| [BUG-112](#bug-112) | 待修复 | [P2] Pilot 钉选窗口在连接存活期间关闭时静默回退到主窗口，未返回文档承诺的 `selection_required: true` | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
+| [BUG-107](#bug-107) | 已修复 | [P2] 侧栏“最近记录”与原生新标签页（`orbit://newtab`）按钮缺少 `.aria_label(...)`，语义树中 `name` 全为空 | `app/src/browser/sidebar.rs`、`app/src/browser/ntp.rs` | 2026-12-17 |
+| [BUG-108](#bug-108) | 已修复 | [P2] `gpui-pilot` 的 `ui.scroll` 无法滚动 OSR 网页正文视口（未暴露网页区域命中节点且不支持坐标滚动） | `crates/gpui-cef/src/platform/cef/mod.rs` | 2026-12-17 |
+| [BUG-109](#bug-109) | 已修复 | [P2] OSR 模式下按 `pagedown` / `pageup` / `home` / `end` 无法滚动网页，`key_down_event` 误将键名首字母填入 `unmodified_character` | `crates/gpui-cef/src/platform/cef/{input,mod}.rs` | 2026-12-17 |
+| [BUG-110](#bug-110) | 已修复 | [P2] 窄窗口（`480×600`）展开侧栏时地址栏被压窄至约 `40px`，网址不可见且站点设置图标溢出叠压右边框 | `app/src/browser/toolbar.rs` | 2026-12-17 |
+| [BUG-111](#bug-111) | 已修复 | [P3] 侧栏底部 `+` 按钮（`sidebar-space-add`）图标/ID 与语义标签（“空间概览”）及点击行为不一致 | `app/src/browser/spaces.rs` | 2026-12-17 |
+| [BUG-112](#bug-112) | 已修复 | [P2] Pilot 钉选窗口在连接存活期间关闭时静默回退到主窗口，未返回文档承诺的 `selection_required: true` | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
 
 ---
 
@@ -1301,121 +1301,63 @@
 <a id="bug-107"></a>
 ## BUG-107　侧栏“最近记录”与原生新标签页（`orbit://newtab`）按钮缺少 `.aria_label(...)`，语义树中 `name` 全为空
 
-- **状态**：`待修复` · P2 · 发现日期 2026-12-17 · 涉及模块：`app/src/browser/sidebar.rs`、`app/src/browser/ntp.rs`
-
-### 现象与复现线索
-- 55 项 `gpui-pilot` 探索测试（`HEAD`: `0f4e658`）中，T06（Run `20261217-184214-028296` 第 47 步，复现 `20261217-184450-343477`）在关闭网页并输入侧栏筛选词后，视觉上已渲染出 `最近记录（1）` 与 `Example Domain`，但语义节点 `recent-record-0` 的 `name` 为 `""`，无法通过名称检索或点击恢复。
-- T10（Run `20261217-184356-963771` 第 40–42 步）在 `orbit://newtab` 页面上，6 个原生 GPUI 交互按钮（`ntp-link-gmail`、`ntp-link-images`、`ntp-link-spaces`、`ntp-link-import`、`ntp-shortcut-add-tab-1`、`ntp-customize-pill-tab-1`）在语义树中均存在且 `hit: true`，但 `name` 全部为 `""`，Pilot 与无障碍读屏无法按标签识别任何新标签页按钮。
-
-### 根因与代码原理
-- `app/src/browser/sidebar.rs:1767-1788`（`render_recent_records`）仅设置了 `.id(ElementId::NamedInteger("recent-record".into(), idx as u64)).role(Role::Button)`，未设置 `.aria_label(...)`。
-- `app/src/browser/ntp.rs:601-654`（`link_btn` 与顶部链接）、`app/src/browser/ntp.rs:995-1010`（`ntp-shortcut-add-*`）以及 `app/src/browser/ntp.rs:1197-1241`（`render_ntp_customize_pill`）均只设置了 `.role(Role::Button)`，未提供 `.aria_label(...)`。GPUI AccessKit 节点不会自动从子文本 `div` 聚合 `label`，导致暴露出来的按钮名称为空字符串。
-
-### 修复方案
-- 为 `recent-record-{idx}` 补充 `.aria_label(title.clone())`（或包含标题与域名），并为 `ntp-link-*`、`ntp-shortcut-add-*`、`ntp-customize-pill-*`（以及快捷方式编辑卡片按钮）补齐对应的中/英文 `.aria_label(...)`。
-- 补充单测或 `ui-review` 回归断言，校验最近记录与 `orbit://newtab` 按钮的 `name` 非空且与可见文本一致。
-
-### 临时规避方式
-- Pilot 自动化中暂时可通过 `id` 前缀（如 `recent-record-0`、`ntp-customize-pill-tab-1`）定位点击；无障碍读屏暂无替代。
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `app/src/browser/sidebar.rs`、`app/src/browser/ntp.rs`
+- **根因**：`render_recent_records`、`render_task_history` 与 `ntp.rs` 内 13 处 `Role::Button` 控件未设置 `.aria_label(...)`，GPUI AccessKit 节点不会从子文本 `div` 自动聚合标签，导致语义树 `name` 为 `""`。
+- **修复**：为 `recent-record-{idx}`、`task-history-item-{idx}` 及 `ntp.rs` 全部交互按钮补齐 `.aria_label(...)` 与 `ntp_theme_label`/`shortcut_action_label` 辅助函数。
+- **验证**：`cargo test -p orbit-browser --bin orbit-browser -- sidebar ntp`（含 `ntp_aria_label_helpers_return_non_empty_labels`）及真机 OSR 实测通过（`recent-record-0` 返回 `"Example Domain"` 且可按名点击打开；`orbit://newtab` 6 个原生 `ntp-*` 按钮均返回非空中文语义名）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
 
 ---
 
 <a id="bug-108"></a>
 ## BUG-108　`gpui-pilot` 的 `ui.scroll` 无法滚动 OSR 网页正文视口
 
-- **状态**：`待修复` · P2 · 发现日期 2026-12-17 · 涉及模块：`crates/gpui-pilot/src/{engine,protocol}.rs`、`crates/gpui-cef/src/platform/cef/mod.rs`
-
-### 现象与复现线索
-- T15（Run `20261217-183848-908351`）与 T16（Run `20261217-183853-866825`）在 OSR 模式下对网页正文执行 `ui.scroll` 均 4/4 次失败，返回 `bad_request: Control has no exposed hit target`。
-
-### 根因与代码原理
-- `crates/gpui-pilot/src/engine.rs:57-89, 209-221` 中，`Operation::Scroll` 必须通过 `position()?` 获取目标控件的命中点；而根节点 `window` 的 `painted` 为 `None`（`hit: false`），同时 OSR `Webview` 容器未在 GPUI AccessKit 树中暴露覆盖 `page_bounds` 的可命中语义节点。
-- 另一方面，`Operation::Scroll` 当前协议也不支持直接传入窗口内坐标点，导致 Pilot 无法用滚轮事件滚动网页正文。
-
-### 修复方案
-- 为 OSR `Webview` 视口暴露可命中的语义节点（如 `#page-viewport` / `Role::Document`），或为 `Operation::Scroll` 增加可选坐标目标（校验落在视口内后分发 `ScrollWheelEvent`）。
-- 增加 `ui.scroll` 滚动 OSR 网页后 `state.page_scroll_offset` 变化的集成回归测试。
-
-### 临时规避方式
-- 测试网页滚动时可暂时先用 `press("space")` 或 `cmd-f` 触发页面滚动。
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `crates/gpui-cef/src/platform/cef/mod.rs`
+- **根因**：OSR `Webview::render` 根 `div()` 未赋予唯一 `ElementId` 与 `Role::Document`，`snapshot().nodes` 中无网页视口可命中节点（`window` 的 `hit: false`），导致 `ui.scroll` 报 `bad_request: Control has no exposed hit target`。
+- **修复**：在 `Webview::render` 根 `div()` 上添加 `ElementId::NamedInteger("page-viewport".into(), cx.entity_id().as_u64())`、`.role(gpui::Role::Document)` 与 `.aria_label("Web page")`，挂载 `on_scroll_wheel` 暴露命中区域。
+- **验证**：`just ui-review --check` 及真机 OSR 实测通过（`find({"role": "Document"})` 命中 `hit: true`，`ui.scroll({"role": "Document"}, 0, -400)` 返回 `ok: true` 且 `page_scroll_offset[1]` 滚至 `800.0`）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
 
 ---
 
 <a id="bug-109"></a>
 ## BUG-109　OSR 模式下按 `pagedown` / `pageup` / `home` / `end` 无法滚动网页
 
-- **状态**：`待修复` · P2 · 发现日期 2026-12-17 · 涉及模块：`crates/gpui-cef/src/platform/cef/{input,mod}.rs`
-
-### 现象与复现线索
-- T20（Run `20261217-184149-154809`，在 `https://quotes.toscrape.com` 且 `focus == "page"` 下复现两次）：`press("space")` 可正常将 `page_scroll_offset` 从 `0.0` 滚动至 `1564.0`，但 `press("pagedown")`、`press("pageup")`、`press("end")`、`press("home")` 均返回 `ok: true` 且 `page_scroll_offset` 完全不变。
-
-### 根因与代码原理
-- `crates/gpui-cef/src/platform/cef/input.rs:83-91, 133-145` 中，`key_down_event` 与 `key_up_event` 直接写入 `event.unmodified_character = first_utf16(&keystroke.key)`。对于 `"pagedown"`、`"pageup"`、`"home"`、`"end"` 等多字符命名非打印键，`first_utf16` 会把键名首字母 ASCII（`'p'` / `'h'` / `'e'`）填入 `unmodified_character`，而非 `0` 或 macOS 功能键码位（`0xF72C`/`0xF72D`/`0xF729`/`0xF72B`）。
-- 同时 `crates/gpui-cef/src/platform/cef/mod.rs:2115-2118` 仅向 CEF 分发 `RAWKEYDOWN`，使 Chromium 收到带有错误字符码的按键事件而未触发页面导航滚动。
-
-### 修复方案
-- 在 `crates/gpui-cef/src/platform/cef/input.rs` 中区分单字符键与命名功能键，修正非打印命名键的 `character` / `unmodified_character` 映射，并核实 macOS OSR 下 CEF 对 `PageDown`/`PageUp`/`Home`/`End` 的滚动分发要求。
-- 在 `input.rs` 补充对应单测，并增加 OSR 实机键盘翻页回归校验。
-
-### 临时规避方式
-- 使用空格键（`space` / `shift-space`）或鼠标滚轮滚动网页。
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `crates/gpui-cef/src/platform/cef/input.rs`
+- **根因**：`key_down_event` 与 `key_up_event` 直接用 `first_utf16(&keystroke.key)` 填充 `unmodified_character`，把 `"pagedown"`/`"pageup"`/`"home"`/`"end"` 等命名非打印键的首字母 ASCII（`'p'`/`'h'`/`'e'`）传给了 CEF。
+- **修复**：新增 `named_key_char` 映射 macOS AppKit/Chromium 功能键 UTF-16 码位（`0xF72C`/`0xF72D`/`0xF729`/`0xF72B` 等），并通过 `build_key_event` 仅对单字符键回退 `first_utf16`，其余非打印命名键返回 `0`。
+- **验证**：`cargo test -p gpui-cef`（206 unit + 1 doc-test 全过，含 `navigation_keys_use_function_key_codepoints_instead_of_first_letter`）及真机 OSR `quotes.toscrape.com` 实测通过（`pagedown`→`1564.0`、`end`→`2203.0`、`pageup`→`639.0`、`home`→`0.0`）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
 
 ---
 
 <a id="bug-110"></a>
 ## BUG-110　窄窗口（`480×600`）展开侧栏时地址栏被压窄至约 `40px`，网址不可见且站点设置图标溢出叠压右边框
 
-- **状态**：`待修复` · P2 · 发现日期 2026-12-17 · 涉及模块：`app/src/browser/toolbar.rs`、`app/src/browser/sidebar.rs`
-
-### 现象与复现线索
-- T30（Run `20261217-184051-308103`，截图 `t30_resize_480x600.png`）：窗口缩放至 `480×600` 且侧栏保持展开（约 `207px`）时，右侧顶栏中的 `#address` 地址栏宽度被挤压到约 `40px`，网址文本完全不可见，且 `#site-info` 站点设置图标向右侧溢出并叠压在地址栏右边框上。
-
-### 根因与代码原理
-- `app/src/browser/toolbar.rs:573-606`（`render_address_bar`）中，`#address` 使用 `.flex_1().min_w_0().pl(px(12.)).pr(px(8.)).gap(px(8.))`，但既未设置 `.overflow_hidden()`，也没有针对窄可用宽度的退化策略；当侧栏未自动收起或让出宽度时，固定左右内边距与 `#site-info` 按钮占满整个极窄地址栏空间。
-
-### 修复方案
-- 为 `#address` 增加 `.overflow_hidden()` 防止内部图标越界叠压边框；当窗口/内容区低于阈值宽度时，自动收窄/折叠侧栏或隐藏次要内联图标（如 `#site-info`）以保障地址栏最小可读宽度。
-- 补充窄窗口（`480×600`）布局回归校验与截图对比。
-
-### 临时规避方式
-- 在极窄窗口下手动点击 `#sidebar` 收起侧边栏。
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `app/src/browser/toolbar.rs`
+- **根因**：`render_address_bar` 中的 `#address` 未设置 `.overflow_hidden()` 且无窄宽退让策略，在 `480×600` 展开侧栏时固定内边距与 `#site-info` 溢出并叠压右边框。
+- **修复**：为 `#address` 增加 `.overflow_hidden()`，并新增 `show_site_info_in_address(width: f32) -> bool` 在实测宽度 `< 140.` 时隐藏 `#site-info`、收紧左右内边距与间距。
+- **验证**：`cargo test -p orbit-browser --bin orbit-browser -- toolbar`（含 `site_info_hides_only_at_measured_narrow_address_widths`）及真机 `480×600` 实测截图确认无重叠裁切。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
 
 ---
 
 <a id="bug-111"></a>
 ## BUG-111　侧栏底部 `+` 按钮（`sidebar-space-add`）图标/ID 与语义标签（“空间概览”）及点击行为不一致
 
-- **状态**：`待修复` · P3 · 发现日期 2026-12-17 · 涉及模块：`app/src/browser/spaces.rs`
-
-### 现象与复现线索
-- T35（Run `20261217-183907-235632`，`--language en`）：侧栏底部右侧的 `+` 按钮 `id` 为 `sidebar-space-add`，图标为加号，但语义名称却为 `"Spaces Overview"`（中文 `"空间概览"`），与顶部工具栏的 `spaces-overview-button` 重名；点击实际打开空间概览而非新建空间。
-
-### 根因与代码原理
-- `app/src/browser/spaces.rs:1098-1114` 中，控件 `id` 命名为 `"sidebar-space-add"` 并渲染 `icon("plus", ...)`，但 `.aria_label` 却写为 `t("空间概览", "Spaces Overview")`，且 `.on_click` 调用 `this.toggle_spaces_overview(window, cx)`。
-
-### 修复方案
-- 统一该按钮的图标、ID、语义标签与点击行为：鉴于顶栏已有独立的 `spaces-overview-button`，建议将 `sidebar-space-add` 的 `.aria_label` 改为 `t("新建空间", "New Space")` 并改为调用 `open_space_dialog(false, ...)`；若产品意图仍为空间概览，则应更换非 `+` 图标与元素 ID 以免混淆。
-
-### 临时规避方式
-- 通过顶栏右上角 `spaces-overview-button` 或 Hub 内的 `#hub-new-space` 进入空间概览与新建空间。
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `app/src/browser/spaces.rs`
+- **根因**：`sidebar-space-add` 渲染 `+` 号图标，但 `.aria_label` 错标为 `空间概览` / `Spaces Overview` 且点击调用 `toggle_spaces_overview`。
+- **修复**：将 `sidebar-space-add` 的 `.aria_label` 改为 `t("新建空间", "New Space")`，点击改为调用 `this.open_space_dialog(false, true, window, cx)`。
+- **验证**：真机双语（中/英）实测通过：`sidebar-space-add` 语义名分别为 `"新建空间"` / `"New Space"`，点击后进入 `layer: "space_dialog"`。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
 
 ---
 
 <a id="bug-112"></a>
 ## BUG-112　Pilot 钉选窗口在连接存活期间关闭时静默回退到主窗口，未返回文档承诺的 `selection_required: true`
 
-- **状态**：`待修复` · P2 · 发现日期 2026-12-17 · 涉及模块：`crates/gpui-pilot/src/client.rs`
-
-### 现象与复现线索
-- T41（Run `20261217-183914-767873`，复现 `20261217-184114-702929`）：先通过 `select_window(w2)` 钉选第二浏览器窗口，再用 `cmd-shift-w` 关闭该窗口。随后调用 `windows()` 返回 `selected_window: null` 且缺少 `selection_required: true`，紧接着调用 `snapshot()` 也静默成功并返回了主窗口（窗口 1）的节点，违背 `crates/gpui-pilot/README.md:53` 与 `docs/ui-review.zh-CN.md:96` 的契约。
-
-### 根因与代码原理
-- `crates/gpui-pilot/src/client.rs:123-130` 中，`selection_required` 仅在传输层断线触发 `invalidate_observation()` 时被置位。
-- 当连接存活期间钉选窗口关闭时，`client.rs:473-478` 直接执行 `self.selected_window = None` 并立刻 `self.observe(...)` 主窗口，没有置位 `self.selection_required = true`；同时 `windows()`（`client.rs:265-272`）也未校验 `self.selected_window` 是否仍在当前窗口列表中。
-
-### 修复方案
-- 无论是在动作后观察阶段（`client.rs:473-478`）还是在 `windows()` 中检测到已钉选的 `selected_window` 已不存在时，均立即置位 `self.selection_required = true` 并清空 `selected_window` 与 `frame`，阻断隐式回退，直到调用方显式执行 `select_window(<id> | null)`。
-- 在 `crates/gpui-pilot/tests/` 中补充钉选窗口存活期内关闭的集成测试。
-
-### 临时规避方式
-- 每次关闭多窗口后显式调用一次 `select_window(null)` 或重新选择目标窗口 ID。
+- **状态**：`已修复`（`4cd7ef9`）；修复日期 2026-12-18；涉及 `crates/gpui-pilot/src/client.rs`、`crates/gpui-pilot/tests/wire_faults.rs`、`crates/gpui-pilot/README.md`、`docs/ui-review.zh-CN.md`
+- **根因**：`Session::windows` 未核对已钉选的 `selected_window` 是否仍在列表中，且 `Session::observe_until` 仅在断线时设置 `selection_required`，外部关闭钉选窗口时未触发强制重选。
+- **修复**：在 `Session::windows` 与 `Session::observe_until` 发现已钉选窗口从 `list_windows` 消失时立即清空 `selected_window`/`frame` 并置位 `selection_required = true`（保留动作自身关闭窗口时返回 `window_closed` 的契约），同步更新 README 与中文文档。
+- **验证**：`cargo test -p gpui-pilot --no-default-features`（44 passed，含新增 `external_pinned_window_close_requires_explicit_reselection_via_windows` 与 `observe_externally_closed_pinned_window_sets_selection_required`）及 `python3 -m unittest scripts/test_ui_review.py`（16 passed）。
+- **完整排查记录**：`git show bf42bff:docs/bugs.md`
