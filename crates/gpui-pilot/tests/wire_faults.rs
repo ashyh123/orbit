@@ -869,3 +869,87 @@ fn observe_externally_closed_pinned_window_sets_selection_required() {
     drop(session);
     server.join().unwrap();
 }
+
+#[test]
+fn slow_idle_watch_keeps_connection_and_returns_reusable_revision() {
+    // BUG-113. A 60 ms reply arriving on a 600 ms watch's final, short
+    // read used to poison the connection even after four valid samples.
+    let host = Host::new();
+    let mut session = LazySession::new(host.path.clone(), "test_ui", host.dir.join("out"));
+    let server = thread::spawn(move || {
+        let mut peer = host.handshake();
+        let mut slow = false;
+        let mut changed = false;
+        loop {
+            let mut line = String::new();
+            if peer.0.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["params"]["op"].as_str().unwrap() {
+                "observe" => {
+                    if slow {
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    let mut view = frame();
+                    if changed {
+                        view["state"]["loaded"] = json!(true);
+                    }
+                    peer.reply(&req, view);
+                }
+                "list_windows" => {
+                    changed = slow;
+                    slow = true;
+                    peer.reply(&req, json!({"windows":[{"window":2,"kind":"settings"}]}));
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+    });
+    let first = session.request(json!({"op":"snapshot"}));
+    assert_eq!(session.request(json!({"op":"windows"}))["ok"], true);
+    let idle = session.request(json!({"op":"snapshot","since":first["revision"],"timeout":0.6}));
+    assert_eq!(idle["changed"], false, "{idle}");
+    assert_eq!(session.request(json!({"op":"windows"}))["ok"], true);
+    let next = session.request(json!({"op":"snapshot","since":idle["revision"],"timeout":0.6}));
+    assert_eq!(next["diff"]["state"]["loaded"], json!([null, true]));
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn timeline_is_pinned_handles_gaps_and_rejects_unannounced_sequence_or_window_changes() {
+    use gpui_pilot::client::follow::TimelineReader;
+    for (seq, window) in [(6, 2), (5, 3)] {
+        let host = Host::new();
+        let mut client = SocketClient::connect(&host.path, "test_ui").unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = host.handshake();
+            for (after, cursor, dropped, kind, id) in [
+                (None, 1, 0, "start", 2),
+                (Some(1), 4, 2, "change", 2),
+                (Some(4), seq, 0, "change", window),
+            ] {
+                let req = peer.next("timeline");
+                assert_eq!(req["params"]["after"], json!(after));
+                assert_eq!(req["params"]["window"], 2);
+                peer.reply(
+                    &req,
+                    json!({"cursor":cursor,"dropped":dropped,"events":[{
+                        "seq":cursor,"t_us":cursor*1000,"kind":kind,"source":"gpui",
+                        "window":id,"surface":id,"data":{}
+                    }]}),
+                );
+            }
+            peer.closed();
+        });
+        client.hello().unwrap();
+        let mut reader = TimelineReader::new(client, Some(2));
+        assert_eq!(reader.read().unwrap()[0]["kind"], "start");
+        assert_eq!(reader.read().unwrap()[0]["dropped_before"], 2);
+        assert_eq!(reader.read().unwrap_err().code, "disconnected");
+        assert_eq!(reader.read().unwrap_err().code, "disconnected");
+        drop(reader);
+        server.join().unwrap();
+    }
+}

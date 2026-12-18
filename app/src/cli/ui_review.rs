@@ -40,6 +40,37 @@ impl UiReviewHost for SednaUiReviewHost {
         guard_context(state)
     }
 
+    fn timeline_state(&self, state: &serde_json::Value) -> serde_json::Value {
+        let mut public = json!({});
+        for key in [
+            "active_space_id",
+            "tab_count",
+            "split_pane_count",
+            "spaces_overview",
+            "sidebar_visible",
+            "page_loading",
+            "find_open",
+            "find_count",
+            "find_active",
+            "find_finished",
+            "can_go_back",
+            "can_go_forward",
+        ] {
+            let value = &state[key];
+            if value.is_boolean() || value.is_number() {
+                public[key] = value.clone();
+            }
+        }
+        if let Some(tab) = state["active_tab_id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix('t'))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            public["active_tab_id"] = json!(format!("t{tab}"));
+        }
+        public
+    }
+
     fn surface(&self, cx: &App) -> Result<HostSurface, PilotError> {
         let browser = browser_windows_front_first(cx)
             .find(|handle| {
@@ -163,20 +194,49 @@ impl UiReviewHost for SednaUiReviewHost {
     }
 }
 
-pub(super) fn handle(request: Request, replies: Replies, cx: &mut App) {
+pub(super) fn handle(connection: u64, request: Request, replies: Replies, cx: &mut App) {
     let id = request.id;
-    gpui_pilot::handle_request(&SednaUiReviewHost, request.params, cx, move |result| {
+    let respond = move |result: Result<serde_json::Value, PilotError>| {
         let reply = match result {
             Ok(value) => Reply::ok(id, value),
             Err(err) => Reply::error(id, Error::new(err.code, err.message)),
         };
         send_reply(&replies, reply);
-    });
+    };
+    if request.params["op"] == "timeline" {
+        gpui_pilot::timeline::request(
+            connection,
+            std::sync::Arc::new(SednaUiReviewHost),
+            request.params,
+            cx,
+            Box::new(respond),
+        );
+    } else {
+        gpui_pilot::handle_request(&SednaUiReviewHost, request.params, cx, respond);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_retains_counts_but_omits_free_text_and_addresses() {
+        let host = SednaUiReviewHost;
+        let state = host.timeline_state(&json!({
+            "tab_count": 2, "active_tab_id":"t7", "active_space_name": "private",
+            "active_tab_url":"https://example.com/private", "find_count":"private",
+            "pane_urls":["private"], "page_loading":false
+        }));
+        assert_eq!(
+            state,
+            json!({"tab_count":2,"active_tab_id":"t7","page_loading":false})
+        );
+        assert_eq!(
+            host.timeline_state(&json!({"active_tab_id":"secret"})),
+            json!({})
+        );
+    }
 
     #[test]
     fn host_guard_context_preserves_space_and_sanitizes_tab_url() {

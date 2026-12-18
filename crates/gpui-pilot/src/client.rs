@@ -1,5 +1,6 @@
 //! Native Unix-socket client and stateful review session for `gpui-pilot`.
 
+pub mod follow;
 mod observe;
 use observe::{timeout, Expectation};
 

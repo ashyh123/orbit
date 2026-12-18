@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>GPUI Pilot · Timeline</title>
+<style>
+:root{color-scheme:light dark;--ink:#162a38;--bg:#f5f7f8;--card:#fff;--line:#dbe3e7;--muted:#546b79;--pilot:#105abe;--platform:#a5400f;--gpui:#0a715b}
+@media(prefers-color-scheme:dark){:root{--ink:#e0ebf2;--bg:#10171d;--card:#172229;--line:#30414c;--muted:#a5b7c2;--pilot:#8cc1ff;--platform:#ffb086;--gpui:#68dabc}}
+*{box-sizing:border-box}
+body{font:15px/1.48 system-ui,sans-serif;color:var(--ink);background:var(--bg);margin:0 auto;max-width:1080px;padding:0 20px 40px}
+header{padding:22px 0 14px;position:sticky;top:0;background:var(--bg);z-index:1}
+h1{font-size:24px;letter-spacing:-.6px;margin:0}
+p{color:var(--muted);font-size:13px}
+nav{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+input[type=search]{border-radius:9px;border:1px solid var(--line);padding:9px 12px;background:var(--card);font-size:14px;flex:1;min-width:150px}
+a{color:var(--pilot)}
+details{border-left:3px solid var(--gpui);border-bottom:1px solid var(--line);background:var(--card)}
+details.platform{border-left-color:var(--platform)}details.pilot{border-left-color:var(--pilot)}
+details.platform,details.pilot{margin-top:12px;font-weight:600}
+summary{display:grid;grid-template-columns:60px 90px 85px 1fr;align-items:center;cursor:pointer;gap:8px;padding:11px}
+summary:hover,details:target{background:color-mix(in srgb,var(--gpui) 9%,var(--card))}
+small,time{color:var(--muted);font-variant-numeric:tabular-nums;font-size:13px}
+strong{font-size:12px;color:var(--gpui);text-transform:uppercase}.platform strong{color:var(--platform)}.pilot strong{color:var(--pilot)}
+pre{padding:14px 16px;margin:0;overflow:auto;font:13px/1.5 ui-monospace,monospace;max-height:400px;border-top:1px solid var(--line)}
+span{overflow-wrap:anywhere}aside{color:var(--platform);padding:8px}
+@media(max-width:650px){summary{grid-template-columns:52px 80px 1fr}span{grid-column:1/-1}}
+</style>
+<header>
+<h1>GPUI Pilot · Timeline</h1>
+<p>Times are relative to subscription. Expand an event for the full diff. “After” gives the preceding input, without implying causality. Reload for new events.</p>
+<nav><input type="search" placeholder="Filter by action, control or source" aria-label="Filter events"><label><input type="checkbox"> Inputs only</label><output></output><a href="timeline.jsonl">JSONL</a></nav>
+</header>
+<script>
+document.addEventListener('DOMContentLoaded',()=>{
+  const [query,inputs]=document.querySelectorAll('input');
+  const rows=Array.from(document.querySelectorAll('details'),node=>[node,node.textContent.toLowerCase()]);
+  function filter(){
+    const term=query.value.trim().toLowerCase();
+    let count=0;
+    for(const [node,text] of rows){
+      node.hidden=(inputs.checked && node.classList.contains('gpui'))||!text.includes(term);
+      if(!node.hidden)count++;
+    }
+    document.querySelector('output').textContent=count+' / '+rows.length;
+  }
+  document.querySelector('nav').addEventListener('input',filter);
+  filter();
+});
+</script>

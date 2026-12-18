@@ -92,7 +92,7 @@ trap 'rm -rf "$STAGING"' EXIT
 mkdir -p "$STAGING/patches"
 cp -R "$SRC_CRATE/." "$STAGING/"
 rm -rf "$STAGING/target"
-cp "$SRC_PATCH" "$STAGING/patches/gpui-ui-review.patch"
+cp "$SRC_PATCH" "$REPO_ROOT/patches/gpui-ui-timeline.patch" "$STAGING/patches/"
 
 python3 - "$STAGING/Cargo.toml" "$ZED_REV" "$ABS_GPUI_PATH" <<'PY'
 import json
