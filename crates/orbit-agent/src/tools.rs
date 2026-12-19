@@ -136,7 +136,7 @@ impl Tool {
 /// The SDK declarations here are checked against sdk.js.
 #[cfg(feature = "cli")]
 pub const SCRIPT_DESCRIPTION: &str = concat!(
-    "Run async JavaScript in QuickJS. Put DOM code in p.eval(). Reuse variables and Page handles in the same session. Run `return orbit.help('topics')` to find more APIs.\n",
+    "Run async JavaScript in QuickJS against Sedna, the live macOS browser with the user's real logins. Sedna auto-starts silently in the background on the first call—do not probe or launch it first. Put DOM code in p.eval(), reuse variables and Page handles in the same session, and combine open/attach + read/snapshot in your first call. Run `return orbit.help('topics')` only for unlisted APIs.\n",
     include_str!("script/sdk.d.ts"),
     r#"
 Use p.read() for text, p.snapshot() (defaults to scope:"viewport"; pass scope:"full" only for off-screen controls) for controls and fresh refs after a page change, and screenshots with orbit.help("mouse") for canvas or visual checks. Use p.describe() / p.collections() for forms, tables, pagination & JSON-LD, and p.click(t, { changes: true }) / p.changes() for newly enabled buttons, alerts, errors & dialogs. Wait for a specific change instead of sleeping.
@@ -197,7 +197,7 @@ pub enum McpMode {
 
 #[cfg(feature = "cli")]
 pub(crate) const MICRO_DESCRIPTION: &str =
-    "Sedna guide {{PROMPT_REVISION}}. Async JS. Verify changes. return orbit.help('guide')";
+    "Sedna {{PROMPT_REVISION}} (auto-starts) open/read/snapshot/click/fill/release orbit.help('guide')";
 
 /// Minimal `script` tool schema for `sedna mcp --micro`.
 #[cfg(feature = "cli")]
@@ -288,7 +288,7 @@ pub const INSTRUCTIONS: &str = r#"Full MCP mode is active. Use `script` for loop
 
 #[cfg(feature = "cli")]
 pub(crate) const SCRIPT_CODE_DESCRIPTION: &str =
-    "Async JavaScript. Combine known steps and return the result or the evidence needed for the next decision.";
+    "Async JavaScript (auto-starts Sedna silently in the background). Combine open/attach + read/snapshot and other known steps in one call, returning the result or evidence needed for the next decision.";
 
 #[cfg(feature = "cli")]
 macro_rules! str_prop {
