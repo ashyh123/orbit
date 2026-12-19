@@ -124,6 +124,9 @@ fn island_mode_for_browser(browser: &BrowserWindow) -> Option<(AgentIslandMode, 
         return None;
     }
     let agent = browser.active_space_agent()?;
+    if !browser.should_show_agent_island_on_active_tab(agent) {
+        return None;
+    }
     let mode = if agent.pending_approval.is_some() {
         AgentIslandMode::Confirming
     } else {
