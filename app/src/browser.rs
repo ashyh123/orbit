@@ -109,6 +109,7 @@ pub use page_events::on_runtime_event;
 pub(crate) use pages::{browser_windows_front_first, send_downloads_to_page};
 pub use session::{
     finish_session, init, launch_links_opened, note_came_back, restore_asleep, restored_place,
+    set_deferred_restore, take_deferred_restore,
 };
 pub(crate) use settings_window::SettingsWindow;
 

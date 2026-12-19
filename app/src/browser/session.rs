@@ -45,6 +45,9 @@ struct Sessions {
     /// The launch is still opening the links it was started with: the tabs
     /// they become are noted (`WindowSession::launch_tabs`).
     launching: bool,
+    /// Formal `--background` launch deferred restoring the saved session until
+    /// user activation; while true, session writes must not overwrite disk.
+    deferred_restore: bool,
 }
 
 impl Global for Sessions {}
@@ -70,6 +73,9 @@ impl Sessions {
     /// Writes the file off the main thread: a sync can take a while.
     fn save_in_background(cx: &mut App) {
         let sessions = cx.global_mut::<Sessions>();
+        if sessions.deferred_restore {
+            return;
+        }
         let (generation, session) = (sessions.next_generation(), sessions.session(false));
         cx.background_executor()
             .spawn(async move { crate::session::write(generation, &session) })
@@ -151,6 +157,26 @@ pub fn launch_links_opened(cx: &mut App) {
     cx.global_mut::<Sessions>().launching = false;
 }
 
+/// Marks whether restoring the user's saved session is deferred until they
+/// activate the app (used by formal `--background` auto-launches).
+pub fn set_deferred_restore(deferred: bool, cx: &mut App) {
+    cx.global_mut::<Sessions>().deferred_restore = deferred;
+}
+
+/// Clears and returns whether a deferred session restore is still pending.
+pub fn take_deferred_restore(cx: &mut App) -> bool {
+    if !cx.has_global::<Sessions>() {
+        return false;
+    }
+    std::mem::take(&mut cx.global_mut::<Sessions>().deferred_restore)
+}
+
+/// Whether restoring the user's saved session is currently deferred.
+pub fn is_deferred_restore(cx: &App) -> bool {
+    cx.try_global::<Sessions>()
+        .is_some_and(|sessions| sessions.deferred_restore)
+}
+
 /// Start Without Restoring: the windows that came back go, the session they
 /// came from is set aside (renamed, so it can be put back by hand), and one
 /// new window opens, on the links that launched the app if they are still
@@ -224,6 +250,12 @@ fn start_afresh(crash: Option<crate::crash::Notice>, cx: &mut App) {
 /// closing them.
 pub fn finish_session(cx: &mut App) {
     if cx.global::<Sessions>().finished {
+        return;
+    }
+    if is_deferred_restore(cx) {
+        cx.global_mut::<Sessions>().finished = true;
+        // The spaces wait a moment before they are written: not past the end.
+        crate::prefs::flush_spaces();
         return;
     }
     for handle in cx.windows() {
