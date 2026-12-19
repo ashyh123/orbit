@@ -121,6 +121,7 @@
 | [BUG-111](#bug-111) | 已修复 | [P3] 侧栏底部 `+` 按钮（`sidebar-space-add`）图标/ID 与语义标签（“空间概览”）及点击行为不一致 | `app/src/browser/spaces.rs` | 2026-12-17 |
 | [BUG-112](#bug-112) | 已修复 | [P2] Pilot 钉选窗口在连接存活期间关闭时静默回退到主窗口，未返回文档承诺的 `selection_required: true` | `crates/gpui-pilot/src/client.rs` | 2026-12-17 |
 | [BUG-113](#bug-113) | 已修复 | [P2] Pilot 等待静止界面变化时，临近截止仍发起读取导致断连 | `crates/gpui-pilot/src/client/observe.rs` | 2026-12-18 |
+| [BUG-114](#bug-114) | 已修复 | [P2] 安静模式下 Agent 操控指示（灵动岛、发光框、光标）和 Esc 接管波及同 Space 其他标签页 | `app/src/browser/{agent,agent_island}.rs` | 2026-12-19 |
 
 ---
 
@@ -1372,3 +1373,13 @@
 - **根因** 在 `0f4e658` 上，`snapshot(since)` 休眠前检查剩余预算，醒来后直接发起下一次读取。隔离 Sedna OSR 空白页上设置 600 ms 等待，每次只读回复最少经过 60 ms 才转发。已有 4 次有效采样，仍在只剩 11–18 ms 时发起第 5 次读取，导致连接被作废。运行 `20261218-171516-754366` 的限速组 4/4 断连，直接转发组 0/4 断连。
 - **修复** 预留至少 20 ms 或本轮最长读取耗时的两倍，休眠后重新检查。预算不足就返回最近一次完整采样和可继续使用的版本。真实传输失败仍作废连接，避免 [BUG-103](#bug-103) 的迟到回复污染下次操作。
 - **验证** 新增 `tests/wire_faults.rs::slow_idle_watch_keeps_connection_and_returns_reusable_revision`，复核无变化、复用版本和后续变化。实机 `20261218-173357-628574/latency.jsonl` 复跑同一延迟序列，两组均 4/4 正常。另一次直连 `20261218-173403-215123/idle.jsonl` 的 12 次等待全部正常。受控延迟用于复现，不能据此估计日常发生率。
+
+---
+
+<a id="bug-114"></a>
+## BUG-114　安静模式下 Agent 操控指示（灵动岛、发光框、光标）和 Esc 接管波及同 Space 其他标签页
+
+- **状态** `已修复` · P2 · 2026-12-19 · `app/src/browser/{agent,agent_island}.rs`
+- **根因** 在 `agents_quiet: true` 下，输入屏蔽已通过 `agent_on_shown_tab()` 收敛到当前 Agent 标签页，但 `render_agent_page_frame`、`render_agent_cursor`、`move_takeover_cursor`、`island_mode_for_browser` 和 `agent_key` 的普通 `Esc` 停止分支仍按 Space 级 `active_space_agent()` / `agent_is_working()` 判断，导致发光框、虚拟光标/原生光标浮层、灵动岛与 `Esc` 接管外溢到同 Space 的其他用户标签页。
+- **修复** 在 `app/src/browser/agent.rs` 新增纯函数 `should_show_agent_page_chrome(on_shown_tab, is_agent_window, agents_quiet)` 与 `should_show_agent_island(on_shown_tab, is_agent_window, agents_quiet, urgent_prompt)` 及对应的 `BrowserWindow` 判定方法；将发光框、光标渲染与 `move_takeover_cursor`、以及普通 `Esc` 停止快捷方式收口至 `should_show_agent_chrome_on_active_tab()`（切换至非 Agent 标签页时隐藏原生光标浮层，保留 `pending_approval` 的 `Esc` 拒绝审批）；在 `app/src/browser/agent_island.rs` 的 `island_mode_for_browser` 改用 `should_show_agent_island_on_active_tab(agent)`（仅在 `pending_approval` 或 `needs_user` 等紧急提示时跨标签页保留）。
+- **验证** `should_show_agent_page_chrome` / `should_show_agent_island` 单元测试覆盖 `agents_quiet`、`on_shown_tab`、`is_agent_window`、`urgent_prompt` 全组合（随 `fix(agent)` 提交合入：`fix(agent): scope control chrome, island, cursor, and Esc to active agent tab (BUG-114)`）。
