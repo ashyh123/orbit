@@ -2628,6 +2628,7 @@ impl BrowserWindow {
             self.agent_on_shown_tab(),
             self.is_agent(),
             crate::settings::current().agents_quiet,
+            self.active_tab_is_user_tab(),
         )
     }
 
@@ -2637,6 +2638,7 @@ impl BrowserWindow {
             self.agent_on_shown_tab(),
             self.is_agent(),
             crate::settings::current().agents_quiet,
+            self.active_tab_is_user_tab(),
             urgent_prompt,
         )
     }
@@ -3039,6 +3041,7 @@ impl BrowserWindow {
         let windowed = self.agent_window_is_windowed(cx);
         let area = self.page_area();
         let shield_if_working = self.agent_shield_if_working();
+        let show_chrome = self.should_show_agent_chrome_on_active_tab();
 
         let mark = match space_id {
             Some(sid) => self
@@ -3049,7 +3052,7 @@ impl BrowserWindow {
         let Some(mark) = mark else {
             return;
         };
-        if !target_is_current || !windowed {
+        if !target_is_current || !windowed || !show_chrome {
             if let Some(overlay) = mark.overlay.as_ref() {
                 overlay.set_visible(false);
             }
@@ -3510,12 +3513,18 @@ fn should_guard_agent_input_decision(
 
 /// Whether agent page chrome (aurora frame, virtual/native cursor, and plain
 /// Esc stop shortcut) should be shown on the currently displayed tab.
+///
+/// Stays aligned with [`should_guard_agent_input_decision`] so a shielded tab
+/// (including secondary `TabOrigin::Agent` tabs) never hides its aurora frame,
+/// Dynamic Island, or `Esc` recovery path.
 fn should_show_agent_page_chrome(
     on_shown_tab: bool,
     is_agent_window: bool,
     agents_quiet: bool,
+    active_is_user_tab: bool,
 ) -> bool {
-    on_shown_tab || is_agent_window || !agents_quiet
+    is_agent_window
+        || should_guard_agent_input_decision(true, agents_quiet, active_is_user_tab, on_shown_tab)
 }
 
 /// Whether the floating Dynamic Island should be shown on the currently
@@ -3525,9 +3534,16 @@ fn should_show_agent_island(
     on_shown_tab: bool,
     is_agent_window: bool,
     agents_quiet: bool,
+    active_is_user_tab: bool,
     urgent_prompt: bool,
 ) -> bool {
-    urgent_prompt || should_show_agent_page_chrome(on_shown_tab, is_agent_window, agents_quiet)
+    urgent_prompt
+        || should_show_agent_page_chrome(
+            on_shown_tab,
+            is_agent_window,
+            agents_quiet,
+            active_is_user_tab,
+        )
 }
 
 /// The tab an agent's call means when it names none. `remembered` is the
@@ -4153,19 +4169,35 @@ mod tests {
         for on_shown_tab in [false, true] {
             for is_agent_window in [false, true] {
                 for agents_quiet in [false, true] {
-                    let expected = on_shown_tab || is_agent_window || !agents_quiet;
-                    assert_eq!(
-                        should_show_agent_page_chrome(on_shown_tab, is_agent_window, agents_quiet),
-                        expected,
-                        "on_shown_tab={on_shown_tab}, is_agent_window={is_agent_window}, agents_quiet={agents_quiet}"
-                    );
+                    for active_is_user_tab in [false, true] {
+                        let shielded = should_guard_agent_input_decision(
+                            true,
+                            agents_quiet,
+                            active_is_user_tab,
+                            on_shown_tab,
+                        );
+                        let expected = is_agent_window || shielded;
+                        assert_eq!(
+                            should_show_agent_page_chrome(
+                                on_shown_tab,
+                                is_agent_window,
+                                agents_quiet,
+                                active_is_user_tab
+                            ),
+                            expected,
+                            "on_shown_tab={on_shown_tab}, is_agent_window={is_agent_window}, agents_quiet={agents_quiet}, active_is_user_tab={active_is_user_tab}"
+                        );
+                    }
                 }
             }
         }
-        assert!(!should_show_agent_page_chrome(false, false, true));
-        assert!(should_show_agent_page_chrome(true, false, true));
-        assert!(should_show_agent_page_chrome(false, true, true));
-        assert!(should_show_agent_page_chrome(false, false, false));
+        // Quiet mode, user's own tab, agent working elsewhere: unlocked & clean.
+        assert!(!should_show_agent_page_chrome(false, false, true, true));
+        // Quiet mode, secondary agent-origin tab: stays aligned with input shield.
+        assert!(should_show_agent_page_chrome(false, false, true, false));
+        assert!(should_show_agent_page_chrome(true, false, true, true));
+        assert!(should_show_agent_page_chrome(false, true, true, true));
+        assert!(should_show_agent_page_chrome(false, false, false, true));
     }
 
     #[test]
@@ -4173,25 +4205,32 @@ mod tests {
         for on_shown_tab in [false, true] {
             for is_agent_window in [false, true] {
                 for agents_quiet in [false, true] {
-                    for urgent_prompt in [false, true] {
-                        let expected =
-                            urgent_prompt || on_shown_tab || is_agent_window || !agents_quiet;
-                        assert_eq!(
-                            should_show_agent_island(
-                                on_shown_tab,
-                                is_agent_window,
-                                agents_quiet,
-                                urgent_prompt
-                            ),
-                            expected,
-                            "on_shown_tab={on_shown_tab}, is_agent_window={is_agent_window}, agents_quiet={agents_quiet}, urgent_prompt={urgent_prompt}"
-                        );
+                    for active_is_user_tab in [false, true] {
+                        for urgent_prompt in [false, true] {
+                            let expected = urgent_prompt
+                                || is_agent_window
+                                || !agents_quiet
+                                || on_shown_tab
+                                || !active_is_user_tab;
+                            assert_eq!(
+                                should_show_agent_island(
+                                    on_shown_tab,
+                                    is_agent_window,
+                                    agents_quiet,
+                                    active_is_user_tab,
+                                    urgent_prompt
+                                ),
+                                expected,
+                                "on_shown_tab={on_shown_tab}, is_agent_window={is_agent_window}, agents_quiet={agents_quiet}, active_is_user_tab={active_is_user_tab}, urgent_prompt={urgent_prompt}"
+                            );
+                        }
                     }
                 }
             }
         }
-        assert!(!should_show_agent_island(false, false, true, false));
-        assert!(should_show_agent_island(false, false, true, true));
+        assert!(!should_show_agent_island(false, false, true, true, false));
+        assert!(should_show_agent_island(false, false, true, true, true));
+        assert!(should_show_agent_island(false, false, true, false, false));
     }
 
     #[test]
