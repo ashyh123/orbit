@@ -32,8 +32,9 @@ use crate::{
     tools::{self, INSTRUCTIONS, TOOLS},
 };
 
-pub(crate) const SLIM_INSTRUCTIONS: &str = r#"Slim MCP mode is active. Use `script` for browser work. Reuse Page handles and variables on this connection.
-- For an existing tab, use `await orbit.spaces()` and `await orbit.takeOver(...)`. For a new page, use `const p = await orbit.open(url)`.
+pub(crate) const SLIM_INSTRUCTIONS: &str = r#"Slim MCP mode is active. Use `script` for browser work; Sedna auto-starts silently in the background on the first call, so do not probe or launch it first. Reuse Page handles and variables on this connection.
+- Combine navigation/attachment and inspection in your first script: `const p = await orbit.open(url); return await p.read()` (or `p.snapshot()`), or find, attach, and inspect an existing tab together (`orbit.spaces()` + `orbit.takeOver(...)` + `read()`/`snapshot()`).
+- Call `orbit.help('topics')` only for unlisted APIs.
 - After a lookup, `await orbit.release()` clears temporary tabs. To deliver a draft or comparison, use `await orbit.release({ keep: [p], name: "Results", present: "notify" })`."#;
 
 pub(crate) const SHARED_INSTRUCTIONS: &str = "\
