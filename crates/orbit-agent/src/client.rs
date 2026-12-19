@@ -377,17 +377,20 @@ fn connect_or_auto_launch(path: &Path) -> Result<Stream, Error> {
             let Some(target) = find_orbit_launch_target() else {
                 return Err(not_reachable(path, &error));
             };
-            if let Err(launch_err) = launch_orbit_in_background(&target) {
-                return Err(Error::new(
-                    code::FAILED,
-                    format!(
-                        "Failed to auto-launch Sedna ({}): {launch_err}. {}",
-                        target.display(),
-                        not_reachable(path, &error).message
-                    ),
-                ));
-            }
-            match wait_for_socket(path, AUTO_LAUNCH_TIMEOUT) {
+            let mut child = match launch_orbit_in_background(&target) {
+                Ok(child) => child,
+                Err(launch_err) => {
+                    return Err(Error::new(
+                        code::FAILED,
+                        format!(
+                            "Failed to auto-launch Sedna ({}): {launch_err}. {}",
+                            target.display(),
+                            not_reachable(path, &error).message
+                        ),
+                    ));
+                }
+            };
+            match wait_for_socket(path, AUTO_LAUNCH_TIMEOUT, Some(&mut child)) {
                 WaitOutcome::Connected(stream) => Ok(stream),
                 WaitOutcome::AgentsDisabled => Err(agents_disabled_error()),
                 WaitOutcome::Err(err) => Err(not_reachable(path, &err)),
@@ -410,7 +413,12 @@ fn connect_or_auto_launch(path: &Path) -> Result<Stream, Error> {
 }
 
 const AUTO_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
-const AUTO_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const AUTO_LAUNCH_POLL_INITIAL: Duration = Duration::from_millis(5);
+const AUTO_LAUNCH_POLL_MAX: Duration = Duration::from_millis(50);
+
+fn next_poll_interval(current: Duration) -> Duration {
+    current.saturating_mul(2).min(AUTO_LAUNCH_POLL_MAX)
+}
 
 fn should_auto_launch_for(
     path: &Path,
@@ -483,23 +491,16 @@ fn find_orbit_launch_target() -> Option<PathBuf> {
     find_orbit_app_bundle()
 }
 
-fn launch_orbit_in_background(app: &Path) -> io::Result<()> {
+fn launch_orbit_in_background(app: &Path) -> io::Result<std::process::Child> {
     use std::process::Stdio;
-    let status = std::process::Command::new("/usr/bin/open")
+    std::process::Command::new("/usr/bin/open")
         .args(["-g", "-j", "-a"])
         .arg(app)
         .args(["--args", "--background"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "/usr/bin/open exited with {status}"
-        )))
-    }
+        .spawn()
 }
 
 enum WaitOutcome {
@@ -508,11 +509,25 @@ enum WaitOutcome {
     Err(io::Error),
 }
 
-fn wait_for_socket(path: &Path, timeout: Duration) -> WaitOutcome {
+fn reap_child(child: &mut Option<&mut std::process::Child>) {
+    if let Some(proc) = child.as_deref_mut() {
+        let _ = proc.try_wait();
+    }
+}
+
+fn wait_for_socket(
+    path: &Path,
+    timeout: Duration,
+    mut child: Option<&mut std::process::Child>,
+) -> WaitOutcome {
     let deadline = Instant::now() + timeout;
+    let mut interval = AUTO_LAUNCH_POLL_INITIAL;
     loop {
         match socket::connect(path) {
-            Ok(stream) => return WaitOutcome::Connected(stream),
+            Ok(stream) => {
+                reap_child(&mut child);
+                return WaitOutcome::Connected(stream);
+            }
             Err(err)
                 if matches!(
                     err.kind(),
@@ -520,17 +535,39 @@ fn wait_for_socket(path: &Path, timeout: Duration) -> WaitOutcome {
                 ) =>
             {
                 if probe_cli_socket(path) {
-                    if let Ok(stream) = socket::connect(path) {
-                        return WaitOutcome::Connected(stream);
-                    }
-                    return WaitOutcome::AgentsDisabled;
+                    let outcome = if let Ok(stream) = socket::connect(path) {
+                        WaitOutcome::Connected(stream)
+                    } else {
+                        WaitOutcome::AgentsDisabled
+                    };
+                    reap_child(&mut child);
+                    return outcome;
                 }
-                if Instant::now() >= deadline {
+                if let Some(proc) = child.as_deref_mut() {
+                    match proc.try_wait() {
+                        Ok(Some(status)) if !status.success() => {
+                            return WaitOutcome::Err(io::Error::other(format!(
+                                "/usr/bin/open exited with {status}"
+                            )));
+                        }
+                        Ok(Some(_)) | Err(_) => {
+                            child = None;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    reap_child(&mut child);
                     return WaitOutcome::Err(err);
                 }
-                std::thread::sleep(AUTO_LAUNCH_POLL_INTERVAL);
+                std::thread::sleep(interval.min(remaining));
+                interval = next_poll_interval(interval);
             }
-            Err(err) => return WaitOutcome::Err(err),
+            Err(err) => {
+                reap_child(&mut child);
+                return WaitOutcome::Err(err);
+            }
         }
     }
 }
@@ -858,7 +895,7 @@ mod tests {
 
         let started = Instant::now();
         assert!(matches!(
-            wait_for_socket(&agent_path, Duration::from_secs(5)),
+            wait_for_socket(&agent_path, Duration::from_secs(5), None),
             WaitOutcome::AgentsDisabled
         ));
         assert!(
@@ -880,5 +917,80 @@ mod tests {
 
         stop.stop();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn auto_launch_poll_interval_doubles_up_to_cap() {
+        let mut current = AUTO_LAUNCH_POLL_INITIAL;
+        assert_eq!(current, Duration::from_millis(5));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            current = next_poll_interval(current);
+            seen.push(current);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_for_socket_wakes_quickly_when_listener_binds() {
+        let folder = Folder::new("fast-wake");
+        let path = folder.0.join("agent.sock");
+        let bind_path = path.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let binder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            let listener = Listener::bind(&bind_path).unwrap();
+            let stream = listener.accept().unwrap();
+            drop(stream);
+            let _ = done_tx.send(());
+        });
+
+        let started = Instant::now();
+        let outcome = wait_for_socket(&path, Duration::from_secs(2), None);
+        let elapsed = started.elapsed();
+        assert!(matches!(outcome, WaitOutcome::Connected(_)));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected fast wakeup (<50ms), took {elapsed:?}"
+        );
+
+        drop(outcome);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        binder.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_socket_fails_fast_when_launcher_exits_nonzero() {
+        let folder = Folder::new("early-exit");
+        let path = folder.0.join("agent.sock");
+        let mut child = std::process::Command::new("/usr/bin/false")
+            .spawn()
+            .unwrap();
+
+        let started = Instant::now();
+        let outcome = wait_for_socket(&path, Duration::from_secs(5), Some(&mut child));
+        let elapsed = started.elapsed();
+        match outcome {
+            WaitOutcome::Err(err) => {
+                assert!(
+                    err.to_string().contains("exited with"),
+                    "unexpected error: {err}"
+                );
+            }
+            _ => panic!("expected WaitOutcome::Err on nonzero launcher exit"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected early failure on nonzero exit, took {elapsed:?}"
+        );
     }
 }

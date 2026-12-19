@@ -375,7 +375,11 @@ fn plan_first_windows() -> FirstWindows {
 fn open_first_windows(first: FirstWindows, arrivals: &Arrivals, cx: &mut App) {
     // Links that launched the app open with what comes back, or instead of
     // the home page.
-    let mut urls = arrivals.take_waiting(cx);
+    let urls = arrivals.take_waiting(cx);
+    open_first_windows_with_urls(first, urls, cx);
+}
+
+fn open_first_windows_with_urls(first: FirstWindows, mut urls: Vec<String>, cx: &mut App) {
     browser::restore_asleep(first.asleep, cx);
     let mut ahead = first.ahead.into_iter();
     let mut windows = Vec::new();
@@ -442,9 +446,21 @@ fn args_request_background(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--background")
 }
 
-pub(crate) fn launch_in_background() -> bool {
+fn launched_with_background_flag() -> bool {
     let args: Vec<String> = std::env::args().collect();
-    args_request_background(&args) || crate::dev::var("ORBIT_DEV_BACKGROUND").is_ok()
+    args_request_background(&args)
+}
+
+fn should_defer_restore(
+    background_flag: bool,
+    has_planned_windows: bool,
+    has_waiting_urls: bool,
+) -> bool {
+    background_flag && !has_planned_windows && !has_waiting_urls
+}
+
+pub(crate) fn launch_in_background() -> bool {
+    launched_with_background_flag() || crate::dev::var("ORBIT_DEV_BACKGROUND").is_ok()
 }
 
 /// macOS takes some tens of milliseconds to put a new window on the screen,
@@ -575,7 +591,17 @@ fn finish_launch(
     {
         log::warn!("could not sweep leftover clone profiles: {err}");
     }
-    let first = first.unwrap_or_else(plan_first_windows);
+    let waiting_urls = arrivals.take_waiting(cx);
+    let defer_restore = should_defer_restore(
+        launched_with_background_flag(),
+        first.is_some(),
+        !waiting_urls.is_empty(),
+    );
+    let first = if defer_restore {
+        None
+    } else {
+        Some(first.unwrap_or_else(plan_first_windows))
+    };
     let mut events = cx.to_async();
     cef.on_event(move |event| browser::on_runtime_event(event, &mut events));
     cx.set_global(Engine(cef.clone()));
@@ -592,10 +618,20 @@ fn finish_launch(
     command_bar::bind_keys(cx);
     cx.set_menus(actions::menus(&[]));
     cx.set_dock_menu(actions::dock_menu());
-    app_icon::apply(&settings::current().app_icon);
+    if !defer_restore {
+        app_icon::apply(&settings::current().app_icon);
+    }
+    let new_window_arrivals = arrivals.clone();
     // Not while a first run has the browser to itself.
-    cx.on_action(|_: &NewWindow, cx| {
-        if !browser::onboarding_under_way() {
+    cx.on_action(move |_: &NewWindow, cx| {
+        if browser::onboarding_under_way() {
+            return;
+        }
+        if browser::take_deferred_restore(cx) {
+            let first = plan_first_windows();
+            open_first_windows(first, &new_window_arrivals, cx);
+            cx.activate(true);
+        } else {
             open_window(WindowStart::home(), cx);
         }
     });
@@ -636,14 +672,25 @@ fn finish_launch(
     })
     .detach();
 
-    startup_mark("set up, opening windows");
-    open_first_windows(first, arrivals, cx);
-    startup_mark("windows opened");
-    updates::start();
-    move_to_applications::offer(cx);
-    telemetry::start(cx);
-    if activate {
-        cx.activate(true);
+    if let Some(first) = first {
+        startup_mark("set up, opening windows");
+        open_first_windows_with_urls(first, waiting_urls, cx);
+        startup_mark("windows opened");
+        updates::start();
+        move_to_applications::offer(cx);
+        telemetry::start(cx);
+        if activate {
+            cx.activate(true);
+        }
+    } else {
+        browser::set_deferred_restore(true, cx);
+        startup_mark("set up, restore deferred");
+        cx.defer(|cx| {
+            app_icon::apply(&settings::current().app_icon);
+            updates::start();
+            move_to_applications::offer(cx);
+            telemetry::start(cx);
+        });
     }
 }
 
@@ -825,16 +872,23 @@ fn main() {
     // moment the closure returns, taking the process with it.
     let cef = runtime.clone();
     let arrivals = Arrivals::default();
-    listening_for_urls(gpui_platform::application(), arrivals.clone())
-        .with_assets(Assets)
-        .run(move |cx| {
-            // 2. Inside gpui's run loop: the windows, and then the engine.
-            if cli::background_ui_review() {
-                cx.begin_background_ui_review();
-                gpui_pilot::install_prompt_builder(cx);
-            }
-            guarded(|| launch(&cef, &arrivals, cx));
-        });
+    let reopen_arrivals = arrivals.clone();
+    let application = listening_for_urls(gpui_platform::application(), arrivals.clone());
+    application.on_reopen(move |cx| {
+        if browser::take_deferred_restore(cx) {
+            let first = plan_first_windows();
+            open_first_windows(first, &reopen_arrivals, cx);
+            cx.activate(true);
+        }
+    });
+    application.with_assets(Assets).run(move |cx| {
+        // 2. Inside gpui's run loop: the windows, and then the engine.
+        if cli::background_ui_review() {
+            cx.begin_background_ui_review();
+            gpui_pilot::install_prompt_builder(cx);
+        }
+        guarded(|| launch(&cef, &arrivals, cx));
+    });
 
     // 3. run() returned, so the message loop is done: shut CEF down.
     runtime.shutdown();
@@ -842,7 +896,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::args_request_background;
+    use super::{args_request_background, should_defer_restore};
 
     #[test]
     fn background_flag_is_detected() {
@@ -859,5 +913,13 @@ mod tests {
             "orbit-browser".into(),
             "--background=1".into(),
         ]));
+    }
+
+    #[test]
+    fn defer_restore_only_for_formal_background_without_windows_or_urls() {
+        assert!(should_defer_restore(true, false, false));
+        assert!(!should_defer_restore(true, true, false));
+        assert!(!should_defer_restore(true, false, true));
+        assert!(!should_defer_restore(false, false, false));
     }
 }
