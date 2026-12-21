@@ -925,7 +925,7 @@ define_tools! {
         description: SCRIPT_DESCRIPTION,
         input: || object(json!({
             "code": str_prop!(SCRIPT_CODE_DESCRIPTION),
-            "session": str_prop!("Optional session id (defaults to a persistent connection session, which the first id you pass also names; a second, different id is an isolated parallel session)."),
+            "session": str_prop!("Optional session id (isolates QuickJS runtime state; different session ids still share this MCP connection's active Space—pass space or task_id in orbit.open/orbit.task to target separate Spaces)."),
             "reset": bool_prop!(false, "Reset the named session before running."),
             "timeout_ms": int_prop!(100, 600000, 60000, "Execution timeout in milliseconds."),
         }), &["code"]),

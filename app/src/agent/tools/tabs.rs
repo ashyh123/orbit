@@ -139,7 +139,7 @@ fn attach_or_create_persistent_task(
             .window
             .read(cx)
             .ok()
-            .is_some_and(|w| w.has_controlled_space(task.space_id));
+            .is_some_and(|w| w.has_space(task.space_id));
         if still_open {
             detach_current_workspace(connection, cx);
             let agent_name = cx
@@ -167,6 +167,7 @@ fn attach_or_create_persistent_task(
                     agent.space_id = Some(task.space_id);
                     agent.claimed_user_space = false;
                     agent.task_id = Some(task_id.to_string());
+                    agent.last_delivered_space_id = None;
                     lock_refs(&agent.refs).clear();
                 }
                 return Ok((task.window, Some(task.space_id)));
@@ -244,6 +245,10 @@ pub(super) fn validate_open_space_combination(
         ));
     }
     Ok(())
+}
+
+pub(super) fn should_reuse_open_tab(params: &Value, picked_profile_mode: bool) -> bool {
+    params.get("new_tab").is_none() && params.get("profile").is_none() && !picked_profile_mode
 }
 
 pub(super) async fn open(
@@ -382,11 +387,7 @@ pub(super) async fn open(
 
     // Agents repeat their opening line in every script; opening an address
     // one of their tabs already shows would only pile up duplicates.
-    let plain = params.get("new_tab").is_none()
-        && space_arg.is_none()
-        && task_id.is_none()
-        && params.get("profile").is_none()
-        && !picked_profile_mode;
+    let plain = should_reuse_open_tab(params, picked_profile_mode);
     let showing = if plain {
         window
             .update(cx, |this, _, cx| this.agent_tabs(space_id, cx))

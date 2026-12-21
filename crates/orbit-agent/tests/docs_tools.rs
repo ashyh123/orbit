@@ -104,3 +104,23 @@ fn docs_quote_real_slim_and_micro_tool_counts() {
         );
     }
 }
+
+#[test]
+fn skill_and_sdk_stay_aligned_on_task_id_and_detach() {
+    let skill = read("crates/orbit-agent/assets/SKILL.md");
+    let sdk = read("crates/orbit-agent/src/script/sdk.d.ts");
+    for needle in ["task_id", "detach", "set_warm"] {
+        assert!(
+            skill.contains(needle),
+            "crates/orbit-agent/assets/SKILL.md missing `{needle}`"
+        );
+    }
+    assert!(
+        sdk.contains("task_id?: string"),
+        "crates/orbit-agent/src/script/sdk.d.ts missing `task_id?: string` in orbit.open/orbit.task"
+    );
+    assert!(
+        sdk.contains("task(") && sdk.contains("\"detach\""),
+        "crates/orbit-agent/src/script/sdk.d.ts must declare orbit.task with `\"detach\"` action"
+    );
+}

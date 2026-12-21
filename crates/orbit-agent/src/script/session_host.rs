@@ -14,8 +14,9 @@ use std::{
 };
 
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
@@ -73,12 +74,109 @@ fn meta_path_for(sock_path: &Path) -> PathBuf {
     sock_path.with_extension("meta")
 }
 
+/// Returns the persistent Space/Task binding sidecar path for a session socket.
+pub fn binding_path_for(sock_path: &Path) -> PathBuf {
+    sock_path.with_extension("binding.json")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SessionBinding {
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+}
+
+impl SessionBinding {
+    fn is_empty(&self) -> bool {
+        self.space_id.is_none() && self.task_id.is_none()
+    }
+}
+
+static BINDING_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn normalize_opt_str(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn read_binding_file(binding_path: &Path) -> SessionBinding {
+    let Ok(raw) = fs::read_to_string(binding_path) else {
+        return SessionBinding::default();
+    };
+    let mut binding: SessionBinding = serde_json::from_str(&raw).unwrap_or_default();
+    binding.space_id = normalize_opt_str(binding.space_id.as_deref());
+    binding.task_id = normalize_opt_str(binding.task_id.as_deref());
+    binding
+}
+
+fn remove_binding_file(binding_path: &Path) {
+    fs::remove_file(binding_path).ok();
+}
+
+fn write_binding_file(binding_path: &Path, binding: &SessionBinding) -> Result<(), Error> {
+    if binding.is_empty() {
+        remove_binding_file(binding_path);
+        return Ok(());
+    }
+    let data = serde_json::to_string(binding).map_err(|err| {
+        Error::new(
+            code::FAILED,
+            format!("Couldn't serialize session binding: {err}"),
+        )
+    })?;
+    let seq = BINDING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{seq}",
+        binding_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("binding.json"),
+        std::process::id()
+    );
+    let tmp_path = binding_path.with_file_name(tmp_name);
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true).mode(0o600);
+    let write_res = (|| -> io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(data.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp_path, binding_path)
+    })();
+    if let Err(err) = write_res {
+        fs::remove_file(&tmp_path).ok();
+        return Err(Error::new(
+            code::FAILED,
+            format!(
+                "Couldn't write session binding {}: {err}",
+                binding_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `req` in the persistent session `session_id`, spawning the background
 /// `orbit __session-host <session_id>` daemon if it is not already running.
 pub fn run_in_session(
     orbit_socket: &Path,
     session_id: &str,
     req: ScriptRequest,
+) -> Result<ScriptOutput, Error> {
+    run_in_session_with_binding(orbit_socket, session_id, req, None, None)
+}
+
+/// Runs `req` in the persistent session `session_id` with optional explicit
+/// `space` or `task_id` attachment overrides.
+pub fn run_in_session_with_binding(
+    orbit_socket: &Path,
+    session_id: &str,
+    req: ScriptRequest,
+    space: Option<&str>,
+    task_id: Option<&str>,
 ) -> Result<ScriptOutput, Error> {
     if session_id.contains('\0') {
         return Err(Error::new(
@@ -108,12 +206,18 @@ pub fn run_in_session(
         }
     };
 
-    let payload = json!({
+    let mut payload = json!({
         "op": "run",
         "code": req.code,
         "reset": req.reset,
         "timeout_ms": req.timeout_ms,
     });
+    if let Some(s) = normalize_opt_str(space) {
+        payload["space"] = Value::String(s);
+    }
+    if let Some(t) = normalize_opt_str(task_id) {
+        payload["task_id"] = Value::String(t);
+    }
     let reply = exchange_ndjson(stream, &payload)?;
 
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -372,6 +476,7 @@ pub fn serve_session_with_ready(
     }
     let sock_path = session_socket_path(orbit_socket, session_id);
     let meta_path = meta_path_for(&sock_path);
+    let binding_path = binding_path_for(&sock_path);
 
     let listener = Listener::bind(&sock_path).map_err(|err| {
         if err.kind() == io::ErrorKind::AddrInUse {
@@ -462,6 +567,7 @@ pub fn serve_session_with_ready(
             &mut stream,
             orbit_socket,
             session_id,
+            &binding_path,
             &sessions,
             &client_slot,
         ) {
@@ -527,6 +633,7 @@ fn handle_connection(
     writer: &mut Stream,
     orbit_socket: &Path,
     session_id: &str,
+    binding_path: &Path,
     sessions: &SessionManager,
     client_slot: &Mutex<Option<Arc<Client>>>,
 ) -> bool {
@@ -559,7 +666,10 @@ fn handle_connection(
 
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
-        "close" => true,
+        "close" => {
+            remove_binding_file(binding_path);
+            true
+        }
         "run" => {
             let Some(script_code) = req.get("code").and_then(Value::as_str) else {
                 let _ = write_reply(
@@ -574,9 +684,22 @@ fn handle_connection(
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
                 .clamp(100, MAX_TIMEOUT_MS);
+            let explicit_space = normalize_opt_str(req.get("space").and_then(Value::as_str));
+            let explicit_task_id = normalize_opt_str(req.get("task_id").and_then(Value::as_str));
 
-            let client = match get_or_connect_client(orbit_socket, session_id, client_slot) {
-                Ok(c) => c,
+            if reset {
+                remove_binding_file(binding_path);
+            }
+
+            let (client, freshly_connected) = match get_or_connect_client(
+                orbit_socket,
+                session_id,
+                binding_path,
+                explicit_space.as_deref(),
+                explicit_task_id.as_deref(),
+                client_slot,
+            ) {
+                Ok(pair) => pair,
                 Err(err) => {
                     let _ = write_reply(
                         writer,
@@ -586,6 +709,24 @@ fn handle_connection(
                 }
             };
 
+            if !freshly_connected && (explicit_space.is_some() || explicit_task_id.is_some()) {
+                if let Err(err) = apply_explicit_binding(
+                    &client,
+                    session_id,
+                    binding_path,
+                    explicit_space.as_deref(),
+                    explicit_task_id.as_deref(),
+                ) {
+                    let _ = write_reply(
+                        writer,
+                        &json!({ "ok": false, "code": err.code, "message": err.message }),
+                    );
+                    return false;
+                }
+            }
+
+            let prev_binding = read_binding_file(binding_path);
+
             let script_req = ScriptRequest {
                 code: script_code.to_string(),
                 session: Some(session_id.to_string()),
@@ -594,7 +735,16 @@ fn handle_connection(
                 cancel: None,
             };
 
-            match sessions.run(client, script_req) {
+            let run_result = sessions.run(client.clone(), script_req);
+            sync_binding_after_run(
+                &client,
+                binding_path,
+                &prev_binding,
+                explicit_space.as_deref(),
+                explicit_task_id.as_deref(),
+            );
+
+            match run_result {
                 Ok(output) => {
                     let mut payload = json!({
                         "ok": true,
@@ -630,17 +780,245 @@ fn handle_connection(
     }
 }
 
+const BINDING_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_task_not_found(err: &Error) -> bool {
+    let msg = err.message.to_ascii_lowercase();
+    msg.contains("no persistent task") || msg.contains("no longer open")
+}
+
+fn is_space_not_found(err: &Error) -> bool {
+    let msg = err.message.to_ascii_lowercase();
+    (err.code == code::REFUSED && msg.contains("no space called")) || msg.contains("not found")
+}
+
+fn is_benign_binding_error(err: &Error) -> bool {
+    err.code == code::UNKNOWN_METHOD
+}
+
+fn apply_explicit_binding(
+    client: &Client,
+    session_id: &str,
+    binding_path: &Path,
+    explicit_space: Option<&str>,
+    explicit_task_id: Option<&str>,
+) -> Result<(), Error> {
+    let mut binding = read_binding_file(binding_path);
+    let mut changed = false;
+
+    if let Some(tid) = explicit_task_id {
+        match client.call(
+            "task",
+            json!({ "action": "claim", "task_id": tid }),
+            Some(BINDING_CALL_TIMEOUT),
+        ) {
+            Ok(res) => {
+                binding.task_id = Some(tid.to_string());
+                if let Some(sid) = normalize_opt_str(res.get("space_id").and_then(Value::as_str)) {
+                    binding.space_id = Some(sid);
+                }
+                changed = true;
+            }
+            Err(err) if is_task_not_found(&err) || is_benign_binding_error(&err) => {
+                // The script itself may create the task via `orbit.open(url, { task_id })`.
+                if binding.task_id.as_deref() != Some(tid) {
+                    binding.task_id = Some(tid.to_string());
+                    changed = true;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    } else if let Some(space) = explicit_space {
+        match client.call(
+            "switch_space",
+            json!({ "space": space, "reason": format!("attach session {session_id}") }),
+            Some(BINDING_CALL_TIMEOUT),
+        ) {
+            Ok(res) => {
+                let resolved = normalize_opt_str(res.get("space_id").and_then(Value::as_str))
+                    .or_else(|| {
+                        normalize_opt_str(res.get("current").and_then(Value::as_str))
+                            .filter(|s| !s.eq_ignore_ascii_case("agents"))
+                    });
+                binding.space_id = resolved;
+                binding.task_id = None;
+                changed = true;
+            }
+            Err(err) if is_benign_binding_error(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    if changed {
+        let _ = write_binding_file(binding_path, &binding);
+    }
+    Ok(())
+}
+
+fn restore_persisted_binding(client: &Client, session_id: &str, binding_path: &Path) {
+    let mut binding = read_binding_file(binding_path);
+    if binding.is_empty() {
+        return;
+    }
+    let original = binding.clone();
+
+    if let Some(tid) = binding.task_id.clone() {
+        match client.call(
+            "task",
+            json!({ "action": "claim", "task_id": tid }),
+            Some(BINDING_CALL_TIMEOUT),
+        ) {
+            Ok(res) => {
+                if let Some(sid) = normalize_opt_str(res.get("space_id").and_then(Value::as_str)) {
+                    binding.space_id = Some(sid);
+                }
+                if binding != original {
+                    let _ = write_binding_file(binding_path, &binding);
+                }
+                return;
+            }
+            Err(err) if is_task_not_found(&err) => {
+                binding.task_id = None;
+            }
+            Err(_) => {
+                return;
+            }
+        }
+    }
+
+    if let Some(sid) = binding.space_id.clone() {
+        match client.call(
+            "switch_space",
+            json!({ "space": sid, "reason": format!("resume session {session_id}") }),
+            Some(BINDING_CALL_TIMEOUT),
+        ) {
+            Ok(res) => {
+                binding.space_id = normalize_opt_str(res.get("space_id").and_then(Value::as_str))
+                    .or_else(|| {
+                        normalize_opt_str(res.get("current").and_then(Value::as_str))
+                            .filter(|s| !s.eq_ignore_ascii_case("agents"))
+                    })
+                    .or(Some(sid));
+            }
+            Err(err) if is_space_not_found(&err) => {
+                binding.space_id = None;
+            }
+            Err(_) => {}
+        }
+    }
+
+    if binding != original {
+        let _ = write_binding_file(binding_path, &binding);
+    }
+}
+
+fn sync_binding_after_run(
+    client: &Client,
+    binding_path: &Path,
+    prev: &SessionBinding,
+    explicit_space: Option<&str>,
+    explicit_task_id: Option<&str>,
+) {
+    if !client.is_open() {
+        return;
+    }
+    let Ok(spaces_val) = client.call("spaces", json!({}), Some(BINDING_CALL_TIMEOUT)) else {
+        return;
+    };
+
+    let mut next = prev.clone();
+    let current = normalize_opt_str(spaces_val.get("current").and_then(Value::as_str))
+        .filter(|s| !s.eq_ignore_ascii_case("agents"));
+    let spaces_array = spaces_val.get("spaces").and_then(Value::as_array);
+    let known_space_ids: Vec<&str> = spaces_array
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let space_exists = |sid: &str| spaces_array.is_some() && known_space_ids.contains(&sid);
+    let last_delivered = normalize_opt_str(
+        spaces_val
+            .get("last_delivered_space_id")
+            .and_then(Value::as_str),
+    )
+    .filter(|s| !s.eq_ignore_ascii_case("agents"))
+    .filter(|sid| space_exists(sid));
+
+    let tasks_val = client
+        .call(
+            "task",
+            json!({ "action": "list" }),
+            Some(BINDING_CALL_TIMEOUT),
+        )
+        .ok();
+    let tasks = tasks_val
+        .as_ref()
+        .and_then(|v| v.get("tasks"))
+        .and_then(Value::as_array);
+
+    if let Some(sid) = current.or(last_delivered) {
+        next.space_id = Some(sid.clone());
+        if let Some(tasks) = tasks {
+            let matched = tasks.iter().find(|t| {
+                t.get("space_id").and_then(Value::as_str) == Some(sid.as_str())
+                    || (explicit_task_id.is_some()
+                        && t.get("task_id").and_then(Value::as_str) == explicit_task_id)
+            });
+            if let Some(task) = matched {
+                next.task_id = normalize_opt_str(task.get("task_id").and_then(Value::as_str));
+            } else if explicit_task_id.is_none() || prev.space_id.as_deref() != Some(sid.as_str()) {
+                next.task_id = None;
+            }
+        } else if explicit_space.is_some() && explicit_task_id.is_none() {
+            next.task_id = None;
+        }
+    } else {
+        // Detached or released (`current == "agents"` and no `last_delivered_space_id`):
+        // preserve space_id if it still exists; clear if destroyed.
+        if let Some(ref sid) = next.space_id {
+            if spaces_array.is_some() && !known_space_ids.contains(&sid.as_str()) {
+                next.space_id = None;
+            }
+        }
+        if let Some(tasks) = tasks {
+            if let Some(ref tid) = next.task_id {
+                if let Some(found) = tasks
+                    .iter()
+                    .find(|t| t.get("task_id").and_then(Value::as_str) == Some(tid.as_str()))
+                {
+                    if let Some(sid) =
+                        normalize_opt_str(found.get("space_id").and_then(Value::as_str))
+                    {
+                        next.space_id = Some(sid);
+                    }
+                } else {
+                    next.task_id = None;
+                }
+            }
+        }
+    }
+
+    if &next != prev {
+        let _ = write_binding_file(binding_path, &next);
+    }
+}
+
 fn get_or_connect_client(
     orbit_socket: &Path,
     session_id: &str,
+    binding_path: &Path,
+    explicit_space: Option<&str>,
+    explicit_task_id: Option<&str>,
     client_slot: &Mutex<Option<Arc<Client>>>,
-) -> Result<Arc<Client>, Error> {
+) -> Result<(Arc<Client>, bool), Error> {
     let mut guard = client_slot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(existing) = guard.as_ref() {
         if existing.is_open() {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), false));
         }
         *guard = None;
     }
@@ -649,8 +1027,19 @@ fn get_or_connect_client(
         &format!("orbit session {session_id}"),
         env!("CARGO_PKG_VERSION"),
     )?);
+    if explicit_space.is_some() || explicit_task_id.is_some() {
+        apply_explicit_binding(
+            &client,
+            session_id,
+            binding_path,
+            explicit_space,
+            explicit_task_id,
+        )?;
+    } else {
+        restore_persisted_binding(&client, session_id, binding_path);
+    }
     *guard = Some(client.clone());
-    Ok(client)
+    Ok((client, true))
 }
 
 fn write_reply(writer: &mut Stream, value: &Value) -> io::Result<()> {
@@ -660,10 +1049,11 @@ fn write_reply(writer: &mut Stream, value: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-/// Closes a running session daemon, or cleans up stale `.sock`/`.meta` files if dead.
+/// Closes a running session daemon, or cleans up stale `.sock`/`.meta`/`.binding.json` files if dead.
 pub fn close_session(orbit_socket: &Path, session_id: &str) -> Result<(), Error> {
     let sock_path = session_socket_path(orbit_socket, session_id);
     let meta_path = meta_path_for(&sock_path);
+    let binding_path = binding_path_for(&sock_path);
 
     match connect(&sock_path) {
         Ok(stream) => {
@@ -689,6 +1079,7 @@ pub fn close_session(orbit_socket: &Path, session_id: &str) -> Result<(), Error>
         {
             fs::remove_file(&sock_path).ok();
             fs::remove_file(&meta_path).ok();
+            remove_binding_file(&binding_path);
             Ok(())
         }
         Err(err) => Err(Error::new(
@@ -1000,5 +1391,509 @@ mod tests {
             let mode = fs::metadata(&log).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[derive(Default)]
+    struct BindingMockState {
+        current_space: Option<String>,
+        last_delivered_space_id: Option<String>,
+        existing_spaces: Vec<String>,
+        tasks: Vec<(String, String)>, // (task_id, space_id)
+        calls: Vec<(String, Value)>,
+    }
+
+    fn mock_orbit_with_bindings(
+        listener: Listener,
+        state: Arc<Mutex<BindingMockState>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            while let Ok(stream) = listener.accept() {
+                let Ok(mut writer) = stream.try_clone() else {
+                    continue;
+                };
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(req) = Request::from_line(&line) else {
+                        break;
+                    };
+                    let reply = {
+                        let mut st = state.lock().unwrap();
+                        if req.method != "hello" {
+                            st.calls.push((req.method.clone(), req.params.clone()));
+                        }
+                        match req.method.as_str() {
+                            "hello" => Reply::ok(req.id, json!({ "protocol": 1, "orbit": "test" })),
+                            "echo" => Reply::ok(req.id, req.params),
+                            "spaces" => {
+                                let listed: Vec<Value> = st
+                                    .existing_spaces
+                                    .iter()
+                                    .map(|id| json!({ "id": id, "name": format!("Space {id}") }))
+                                    .collect();
+                                let current =
+                                    st.current_space.clone().unwrap_or_else(|| "agents".into());
+                                let mut payload = json!({ "spaces": listed, "current": current });
+                                if let Some(ref delivered) = st.last_delivered_space_id {
+                                    payload["last_delivered_space_id"] =
+                                        Value::String(delivered.clone());
+                                }
+                                Reply::ok(req.id, payload)
+                            }
+                            "switch_space" => {
+                                let wanted = req
+                                    .params
+                                    .get("space")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if wanted.eq_ignore_ascii_case("agents") {
+                                    st.current_space = None;
+                                    Reply::ok(req.id, json!({ "current": "agents" }))
+                                } else if st.existing_spaces.iter().any(|s| s == &wanted) {
+                                    st.current_space = Some(wanted.clone());
+                                    Reply::ok(
+                                        req.id,
+                                        json!({
+                                            "current": wanted,
+                                            "space_id": wanted,
+                                            "space": format!("Space {wanted}"),
+                                        }),
+                                    )
+                                } else {
+                                    Reply::error(
+                                        req.id,
+                                        Error::new(
+                                            code::REFUSED,
+                                            format!(
+                                                "There is no space called {wanted:?}. `spaces` lists them."
+                                            ),
+                                        ),
+                                    )
+                                }
+                            }
+                            "task" => {
+                                let action = req
+                                    .params
+                                    .get("action")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                match action {
+                                    "list" => {
+                                        let tasks: Vec<Value> = st
+                                            .tasks
+                                            .iter()
+                                            .map(|(tid, sid)| {
+                                                json!({
+                                                    "task_id": tid,
+                                                    "space_id": sid,
+                                                    "state": "active",
+                                                })
+                                            })
+                                            .collect();
+                                        Reply::ok(req.id, json!({ "tasks": tasks }))
+                                    }
+                                    "claim" => {
+                                        let tid = req
+                                            .params
+                                            .get("task_id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        if let Some((_, sid)) =
+                                            st.tasks.iter().find(|(t, _)| t == &tid).cloned()
+                                        {
+                                            st.current_space = Some(sid.clone());
+                                            Reply::ok(
+                                                req.id,
+                                                json!({
+                                                    "task_id": tid,
+                                                    "space_id": sid,
+                                                    "state": "active",
+                                                }),
+                                            )
+                                        } else {
+                                            Reply::error(
+                                                req.id,
+                                                Error::new(
+                                                    code::FAILED,
+                                                    format!("No persistent task {tid:?} found."),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    other => Reply::error(
+                                        req.id,
+                                        Error::new(code::BAD_REQUEST, format!("bad task {other}")),
+                                    ),
+                                }
+                            }
+                            "open_mock" => {
+                                let sid = req
+                                    .params
+                                    .get("space_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("100")
+                                    .to_string();
+                                if !st.existing_spaces.iter().any(|s| s == &sid) {
+                                    st.existing_spaces.push(sid.clone());
+                                }
+                                st.current_space = Some(sid.clone());
+                                if let Some(tid) = req.params.get("task_id").and_then(Value::as_str)
+                                {
+                                    st.tasks.retain(|(t, _)| t != tid);
+                                    st.tasks.push((tid.to_string(), sid.clone()));
+                                }
+                                Reply::ok(req.id, json!({ "space_id": sid }))
+                            }
+                            "release_mock" => {
+                                let keep = req
+                                    .params
+                                    .get("keep")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                if !keep {
+                                    st.last_delivered_space_id = None;
+                                    if let Some(sid) = st.current_space.take() {
+                                        st.existing_spaces.retain(|s| s != &sid);
+                                        st.tasks.retain(|(_, s)| s != &sid);
+                                    }
+                                } else if let Some(sid) = st.current_space.take() {
+                                    st.last_delivered_space_id = Some(sid);
+                                }
+                                Reply::ok(req.id, json!({ "ok": true }))
+                            }
+                            "stop_mock" => return,
+                            other => Reply::error(
+                                req.id,
+                                Error::new(code::UNKNOWN_METHOD, format!("no {other}")),
+                            ),
+                        }
+                    };
+                    if writer
+                        .write_all((reply.to_line() + "\n").as_bytes())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn binding_file_is_0600_atomic_and_removed_when_empty() {
+        let folder = Folder::new("sess-bind-perms");
+        let sock = folder.0.join("orbit-js-0123456789abcdef.sock");
+        let binding_path = binding_path_for(&sock);
+        assert_eq!(
+            binding_path,
+            folder.0.join("orbit-js-0123456789abcdef.binding.json")
+        );
+
+        let b1 = SessionBinding {
+            space_id: Some("1001".into()),
+            task_id: Some("task-a".into()),
+        };
+        write_binding_file(&binding_path, &b1).unwrap();
+        assert_eq!(read_binding_file(&binding_path), b1);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&binding_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Empty binding deletes the sidecar.
+        write_binding_file(&binding_path, &SessionBinding::default()).unwrap();
+        assert!(!binding_path.exists());
+    }
+
+    #[test]
+    fn binding_persists_across_idle_exit_reattaches_and_clears_on_close_or_reset() {
+        let folder = Folder::new("sess-bind-life");
+        let orbit_sock = folder.0.join("agent.sock");
+        let state = Arc::new(Mutex::new(BindingMockState::default()));
+        let orbit = mock_orbit_with_bindings(Listener::bind(&orbit_sock).unwrap(), state.clone());
+        let session_id = "persist-s1";
+        let sess_sock = session_socket_path(&orbit_sock, session_id);
+        let binding_path = binding_path_for(&sess_sock);
+
+        // Start host #1 with short idle timeout.
+        let (sig1, ready1) = io::pipe().unwrap();
+        let serve_sock = orbit_sock.clone();
+        let host1 = std::thread::spawn(move || {
+            serve_session_with_ready(&serve_sock, session_id, Duration::from_millis(250), ready1)
+                .unwrap();
+        });
+        assert_eq!(
+            read_startup_signal(sig1, Instant::now() + Duration::from_secs(5)).unwrap(),
+            READY
+        );
+
+        // Open a space + task in host #1 -> post-run sync writes .binding.json.
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "await orbit.call('open_mock', { space_id: '777', task_id: 'tk-1' }); 'ok'"
+                    .into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_binding_file(&binding_path),
+            SessionBinding {
+                space_id: Some("777".into()),
+                task_id: Some("tk-1".into()),
+            }
+        );
+
+        // Wait for idle timeout exit -> .binding.json MUST survive.
+        host1.join().unwrap();
+        assert!(!sess_sock.exists());
+        assert!(binding_path.exists(), "binding must survive idle exit");
+
+        // Simulate Orbit losing current connection space before host #2 connects.
+        state.lock().unwrap().current_space = None;
+        state.lock().unwrap().calls.clear();
+
+        // Start host #2 -> reconnecting re-claims task 'tk-1' and re-locks to space '777'.
+        let (sig2, ready2) = io::pipe().unwrap();
+        let serve_sock2 = orbit_sock.clone();
+        let host2 = std::thread::spawn(move || {
+            serve_session_with_ready(&serve_sock2, session_id, Duration::from_secs(30), ready2)
+                .unwrap();
+        });
+        assert_eq!(
+            read_startup_signal(sig2, Instant::now() + Duration::from_secs(5)).unwrap(),
+            READY
+        );
+
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "return await orbit.call('echo', { ok: true });".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.current_space.as_deref(), Some("777"));
+            assert!(st
+                .calls
+                .iter()
+                .any(|(m, p)| { m == "task" && p["action"] == "claim" && p["task_id"] == "tk-1" }));
+        }
+
+        // `reset: true` deletes .binding.json.
+        state.lock().unwrap().current_space = None;
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "1 + 1".into(),
+                session: Some(session_id.into()),
+                reset: true,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !binding_path.exists(),
+            "binding must be cleared on reset: true"
+        );
+
+        // Explicit space override persists again, and `close_session` deletes .binding.json.
+        state.lock().unwrap().existing_spaces.push("888".into());
+        run_in_session_with_binding(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "42".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+            Some("888"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read_binding_file(&binding_path).space_id.as_deref(),
+            Some("888")
+        );
+
+        close_session(&orbit_sock, session_id).unwrap();
+        host2.join().unwrap();
+        assert!(
+            !binding_path.exists(),
+            "binding must be deleted on close_session"
+        );
+
+        // Stop mock orbit cleanly.
+        if let Ok(c) = Client::connect(&orbit_sock, "cleanup", "0") {
+            let _ = c.call("stop_mock", json!({}), Some(Duration::from_secs(1)));
+        }
+        orbit.join().unwrap();
+    }
+
+    #[test]
+    fn reconnect_clears_stale_binding_and_preserves_space_on_keep_release() {
+        let folder = Folder::new("sess-bind-stale");
+        let orbit_sock = folder.0.join("agent.sock");
+        let state = Arc::new(Mutex::new(BindingMockState {
+            current_space: None,
+            last_delivered_space_id: None,
+            existing_spaces: vec!["555".into()],
+            tasks: Vec::new(),
+            calls: Vec::new(),
+        }));
+        let orbit = mock_orbit_with_bindings(Listener::bind(&orbit_sock).unwrap(), state.clone());
+        let session_id = "stale-s1";
+        let binding_path = binding_path_for(&session_socket_path(&orbit_sock, session_id));
+
+        // Seed stale task + live space; reconnect should drop stale task and fall back to space 555.
+        write_binding_file(
+            &binding_path,
+            &SessionBinding {
+                space_id: Some("555".into()),
+                task_id: Some("gone-task".into()),
+            },
+        )
+        .unwrap();
+
+        let (sig, ready) = io::pipe().unwrap();
+        let serve_sock = orbit_sock.clone();
+        let host = std::thread::spawn(move || {
+            serve_session_with_ready(&serve_sock, session_id, Duration::from_secs(30), ready)
+                .unwrap();
+        });
+        assert_eq!(
+            read_startup_signal(sig, Instant::now() + Duration::from_secs(5)).unwrap(),
+            READY
+        );
+
+        // release({ keep: true }) sets current_space = None while keeping 555 in existing_spaces.
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "await orbit.call('release_mock', { keep: true }); 'kept'".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let after_keep = read_binding_file(&binding_path);
+        assert_eq!(after_keep.task_id, None, "stale task should be cleared");
+        assert_eq!(
+            after_keep.space_id.as_deref(),
+            Some("555"),
+            "kept space should remain bound"
+        );
+
+        // Re-claim 555 then release({ keep: false }) destroying 555 -> space_id should be cleared.
+        state.lock().unwrap().current_space = Some("555".into());
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "await orbit.call('release_mock', { keep: false }); 'gone'".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !binding_path.exists(),
+            "destroyed space should clear binding"
+        );
+
+        close_session(&orbit_sock, session_id).unwrap();
+        host.join().unwrap();
+        if let Ok(c) = Client::connect(&orbit_sock, "cleanup", "0") {
+            let _ = c.call("stop_mock", json!({}), Some(Duration::from_secs(1)));
+        }
+        orbit.join().unwrap();
+    }
+
+    #[test]
+    fn single_run_open_and_release_keep_captures_last_delivered_space_id() {
+        let folder = Folder::new("sess-bind-delivered");
+        let orbit_sock = folder.0.join("agent.sock");
+        let state = Arc::new(Mutex::new(BindingMockState::default()));
+        let orbit = mock_orbit_with_bindings(Listener::bind(&orbit_sock).unwrap(), state.clone());
+        let session_id = "delivered-s1";
+        let binding_path = binding_path_for(&session_socket_path(&orbit_sock, session_id));
+
+        let (sig, ready) = io::pipe().unwrap();
+        let serve_sock = orbit_sock.clone();
+        let host = std::thread::spawn(move || {
+            serve_session_with_ready(&serve_sock, session_id, Duration::from_secs(30), ready)
+                .unwrap();
+        });
+        assert_eq!(
+            read_startup_signal(sig, Instant::now() + Duration::from_secs(5)).unwrap(),
+            READY
+        );
+
+        // Single script does open + release({ keep: true }) with no prior .binding.json.
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "await orbit.call('open_mock', { space_id: '999', task_id: 'tk-del' }); await orbit.call('release_mock', { keep: true }); 'ok'".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_binding_file(&binding_path),
+            SessionBinding {
+                space_id: Some("999".into()),
+                task_id: Some("tk-del".into()),
+            }
+        );
+
+        // If `last_delivered_space_id` points to a deleted space, it must not re-bind it.
+        state.lock().unwrap().existing_spaces.clear();
+        state.lock().unwrap().tasks.clear();
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "'check'".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        assert!(!binding_path.exists());
+
+        close_session(&orbit_sock, session_id).unwrap();
+        host.join().unwrap();
+        if let Ok(c) = Client::connect(&orbit_sock, "cleanup", "0") {
+            let _ = c.call("stop_mock", json!({}), Some(Duration::from_secs(1)));
+        }
+        orbit.join().unwrap();
     }
 }

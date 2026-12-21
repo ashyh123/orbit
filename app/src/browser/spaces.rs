@@ -101,10 +101,11 @@ impl Space {
     }
 
     pub(super) fn should_persist(&self) -> bool {
-        !self
-            .control
-            .as_ref()
-            .is_some_and(|c| c.created_for_task && !self.has_protected_content())
+        self.keep_warm
+            || !self
+                .control
+                .as_ref()
+                .is_some_and(|c| c.created_for_task && !self.has_protected_content())
     }
 
     pub(super) fn pinned_count(&self) -> usize {
@@ -1219,5 +1220,24 @@ impl BrowserWindow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_warm_task_space_persists() {
+        let mut space = Space::new(1, "Warm Task", "", crate::style::theme_preset(0));
+        space.control = Some(agent::SpaceControl::for_test(true));
+        assert!(!space.should_persist());
+
+        space.keep_warm = true;
+        assert!(space.should_persist());
+
+        space.keep_warm = false;
+        space.control = None;
+        assert!(space.should_persist());
     }
 }

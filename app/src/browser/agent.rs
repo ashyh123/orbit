@@ -686,6 +686,11 @@ pub(super) fn should_auto_name_space(created_for_task: bool, current_name: &str)
     created_for_task && current_name.trim().is_empty()
 }
 
+/// Whether a space should be destroyed when agent control finishes.
+fn should_destroy_finished_space(created_for_task: bool, keep_warm: bool, is_empty: bool) -> bool {
+    created_for_task && !keep_warm && is_empty
+}
+
 /// Whether a space is persisted to disk (never in private or agent-only windows).
 pub(super) fn space_is_persisted(is_private: bool, is_agent: bool, should_persist: bool) -> bool {
     !is_private && !is_agent && should_persist
@@ -963,6 +968,20 @@ impl BrowserWindow {
         )
     }
 
+    /// Whether a space with `space_id` exists in this window (regardless of
+    /// whether it is currently agent-controlled or has been released to the user).
+    pub(crate) fn has_space(&self, space_id: u64) -> bool {
+        self.spaces.iter().any(|space| space.id == space_id)
+    }
+
+    /// Whether `space_id` exists and has `keep_warm` enabled.
+    pub(crate) fn space_is_keep_warm(&self, space_id: u64) -> bool {
+        self.spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .is_some_and(|space| space.keep_warm)
+    }
+
     /// Whether a space with `space_id` exists in this window and is currently
     /// controlled by an agent.
     pub(crate) fn has_controlled_space(&self, space_id: u64) -> bool {
@@ -1219,7 +1238,8 @@ impl BrowserWindow {
             .any(|space| space.control.as_ref().is_some_and(|c| c.connection != 0))
     }
 
-    /// Reclaims an existing agent-controlled task space for a new connection,
+    /// Reclaims an existing task space for a new connection (including one
+    /// previously delivered as a persistent user space with `control == None`),
     /// preserving any explicit user pause (`TakenOver`).
     pub(crate) fn agent_reclaim_task_space(
         &mut self,
@@ -1228,9 +1248,12 @@ impl BrowserWindow {
         agent_name: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(idx) = self.space_index_of(space_id) else {
+        let Some(idx) = self.spaces.iter().position(|space| space.id == space_id) else {
             return false;
         };
+        if self.spaces[idx].control.is_none() {
+            return self.claim_space(space_id, new_connection, agent_name, cx);
+        }
         let Some(control) = self.spaces[idx].control.as_mut() else {
             return false;
         };
@@ -1406,10 +1429,11 @@ impl BrowserWindow {
             }
         }
 
-        let should_destroy = created_for_task
-            && self.spaces[idx].tabs.is_empty()
+        let is_empty = self.spaces[idx].tabs.is_empty()
             && self.spaces[idx].favorites.is_empty()
             && self.spaces[idx].folders.is_empty();
+        let should_destroy =
+            should_destroy_finished_space(created_for_task, self.spaces[idx].keep_warm, is_empty);
 
         if !self.is_private() {
             let mut urls: Vec<crate::task_history::TaskRunUrl> = Vec::new();
@@ -4512,6 +4536,14 @@ mod tests {
         assert!(!space_is_persisted(true, false, true));
         assert!(!space_is_persisted(false, true, true));
         assert!(!space_is_persisted(true, true, true));
+    }
+
+    #[test]
+    fn should_destroy_finished_space_preserves_keep_warm_even_when_empty() {
+        assert!(should_destroy_finished_space(true, false, true));
+        assert!(!should_destroy_finished_space(true, true, true));
+        assert!(!should_destroy_finished_space(true, false, false));
+        assert!(!should_destroy_finished_space(false, false, true));
     }
 
     #[test]
