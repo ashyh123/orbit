@@ -42,13 +42,15 @@ use super::network::{
 };
 use super::snapshot::{click_reply, same_address, wants_snapshot};
 use super::tabs::{
-    actionable_tail, clip_read, parse_open_space_arg, validate_open_space_combination, web_address,
+    actionable_tail, clip_read, parse_open_space_arg, should_reuse_open_tab,
+    validate_open_space_combination, web_address,
 };
 use super::wait::parse_wait_params;
 use super::workspace::{
     format_release_text, format_wait_for_control_exhausted, parse_hand_off_reason,
     parse_release_keep, parse_release_name, parse_release_present, parse_take_over_params,
     parse_wait_for_control_config, parse_wait_for_control_timeout, resolve_switch_space_target,
+    update_task_on_release,
 };
 use super::{does, doing, hits_page_while_dialog_open};
 
@@ -1894,4 +1896,76 @@ fn wait_for_control_exhausted_signals_stop_without_retry() {
     let timeout_text = by_timeout["text"].as_str().unwrap();
     assert!(timeout_text.contains("Timed out waiting for the person to hand control back."));
     assert!(timeout_text.contains("Do not call wait_for_control again"));
+}
+
+#[test]
+fn open_reuses_existing_tab_for_space_and_task_unless_explicitly_new_or_profiled() {
+    assert!(should_reuse_open_tab(
+        &json!({ "url": "https://example.com" }),
+        false
+    ));
+    assert!(should_reuse_open_tab(
+        &json!({ "url": "https://example.com", "space": "Work" }),
+        false
+    ));
+    assert!(should_reuse_open_tab(
+        &json!({ "url": "https://example.com", "task_id": "t1" }),
+        false
+    ));
+    assert!(!should_reuse_open_tab(
+        &json!({ "url": "https://example.com", "space": "Work", "new_tab": true }),
+        false
+    ));
+    assert!(!should_reuse_open_tab(
+        &json!({ "url": "https://example.com", "task_id": "t1", "new_tab": true }),
+        false
+    ));
+    assert!(!should_reuse_open_tab(
+        &json!({ "url": "https://example.com", "space": "Work", "new_tab": false }),
+        false
+    ));
+    assert!(!should_reuse_open_tab(
+        &json!({ "url": "https://example.com", "profile": "ephemeral" }),
+        false
+    ));
+    assert!(!should_reuse_open_tab(
+        &json!({ "url": "https://example.com", "space": "Work" }),
+        true
+    ));
+}
+
+#[test]
+fn release_keeps_task_detached_when_keeping_tabs_and_removes_on_keep_none() {
+    let mut registry: crate::agent::TaskRegistry<()> = crate::agent::TaskRegistry::default();
+    registry.insert(PersistentTask {
+        task_id: "kept-task".into(),
+        label: "Kept".into(),
+        window: (),
+        space_id: 10,
+        state: TaskState::Active,
+        owner_connection: Some(3),
+        hand_off_reason: None,
+        scope: Guardrails::default(),
+    });
+    registry.insert(PersistentTask {
+        task_id: "disposed-task".into(),
+        label: "Disposed".into(),
+        window: (),
+        space_id: 20,
+        state: TaskState::Active,
+        owner_connection: Some(4),
+        hand_off_reason: None,
+        scope: Guardrails::default(),
+    });
+
+    update_task_on_release(&mut registry, "kept-task", &Keep::All);
+    let kept = registry
+        .get("kept-task")
+        .expect("task must remain registered");
+    assert_eq!(kept.state, TaskState::Detached);
+    assert_eq!(kept.owner_connection, None);
+    assert_eq!(kept.space_id, 10);
+
+    update_task_on_release(&mut registry, "disposed-task", &Keep::None);
+    assert!(!registry.contains("disposed-task"));
 }

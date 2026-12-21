@@ -241,6 +241,8 @@ enum RunCommand {
     Exec {
         source: RunSource,
         session: Option<String>,
+        space: Option<String>,
+        task_id: Option<String>,
         reset: bool,
         timeout_ms: u64,
         json: bool,
@@ -264,6 +266,12 @@ struct RunArgs {
     /// Persist top-level variables and Page handles across runs (default: $SEDNA_SESSION)
     #[arg(long, value_name = "ID")]
     session: Option<String>,
+    /// Target Space name or id to attach before running (default: $SEDNA_SPACE)
+    #[arg(long, value_name = "NAME_OR_ID")]
+    space: Option<String>,
+    /// Target persistent task id to claim/attach before running (default: $SEDNA_TASK_ID)
+    #[arg(long = "task-id", value_name = "ID")]
+    task_id: Option<String>,
     /// Reset the named session before running
     #[arg(long)]
     reset: bool,
@@ -277,6 +285,36 @@ struct RunArgs {
     file: Option<String>,
 }
 
+struct RunParts {
+    source: RunSource,
+    session: Option<String>,
+    space: Option<String>,
+    task_id: Option<String>,
+    reset: bool,
+    timeout_ms: u64,
+    json: bool,
+}
+
+fn normalize_binding_arg(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+}
+
+fn resolve_arg_with_env(cli: Option<String>, env: Option<String>) -> Option<String> {
+    normalize_binding_arg(cli).or_else(|| normalize_binding_arg(env))
+}
+
+#[cfg(feature = "script")]
+fn space_or_env(space: Option<String>) -> Option<String> {
+    resolve_arg_with_env(space, std::env::var("SEDNA_SPACE").ok())
+}
+
+#[cfg(feature = "script")]
+fn task_id_or_env(task_id: Option<String>) -> Option<String> {
+    resolve_arg_with_env(task_id, std::env::var("SEDNA_TASK_ID").ok())
+}
+
 impl RunArgs {
     fn validate(&self) -> Result<(), String> {
         if self
@@ -286,22 +324,38 @@ impl RunArgs {
         {
             return Err("--session requires a non-empty session id".into());
         }
+        if self
+            .space
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.trim().starts_with('-'))
+        {
+            return Err("--space requires a non-empty space name or id".into());
+        }
+        if self
+            .task_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.trim().starts_with('-'))
+        {
+            return Err("--task-id requires a non-empty task id".into());
+        }
         Ok(())
     }
 
-    fn into_parts(self) -> (RunSource, Option<String>, bool, u64, bool) {
+    fn into_parts(self) -> RunParts {
         let source = match (self.eval, self.file) {
             (Some(code), _) => RunSource::Eval(code),
             (None, Some(path)) => RunSource::File(path),
             (None, None) => RunSource::Stdin,
         };
-        (
+        RunParts {
             source,
-            self.session,
-            self.reset,
-            self.timeout_ms.clamp(100, MAX_CLI_TIMEOUT_MS),
-            self.json,
-        )
+            session: self.session,
+            space: normalize_binding_arg(self.space),
+            task_id: normalize_binding_arg(self.task_id),
+            reset: self.reset,
+            timeout_ms: self.timeout_ms.clamp(100, MAX_CLI_TIMEOUT_MS),
+            json: self.json,
+        }
     }
 }
 
@@ -310,13 +364,15 @@ fn parse_run_args(args: &[&str]) -> Result<RunCommand, String> {
     match RunArgs::try_parse_from(std::iter::once("run").chain(args.iter().copied())) {
         Ok(a) => {
             a.validate()?;
-            let (source, session, reset, timeout_ms, json) = a.into_parts();
+            let parts = a.into_parts();
             Ok(RunCommand::Exec {
-                source,
-                session,
-                reset,
-                timeout_ms,
-                json,
+                source: parts.source,
+                session: parts.session,
+                space: parts.space,
+                task_id: parts.task_id,
+                reset: parts.reset,
+                timeout_ms: parts.timeout_ms,
+                json: parts.json,
             })
         }
         Err(e) if e.kind() == ErrorKind::DisplayHelp => Ok(RunCommand::Help),
@@ -723,14 +779,62 @@ fn value_with_image(out: &ScriptOutput) -> Value {
 }
 
 #[cfg(feature = "script")]
+fn attach_client_binding(
+    client: &Client,
+    reason: &str,
+    space: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<(), orbit_agent::protocol::Error> {
+    let timeout = Some(Duration::from_secs(10));
+    if let Some(tid) = task_id {
+        match client.call(
+            "task",
+            json!({ "action": "claim", "task_id": tid }),
+            timeout,
+        ) {
+            Ok(_) => Ok(()),
+            Err(err)
+                if {
+                    let msg = err.message.to_ascii_lowercase();
+                    msg.contains("no persistent task") || msg.contains("no longer open")
+                } =>
+            {
+                // The script itself may create the task via `orbit.open(url, { task_id })`.
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    } else if let Some(s) = space {
+        client
+            .call(
+                "switch_space",
+                json!({ "space": s, "reason": reason }),
+                timeout,
+            )
+            .map(|_| ())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "script")]
+#[derive(Default)]
+struct ScriptBinding {
+    space: Option<String>,
+    task_id: Option<String>,
+}
+
+#[cfg(feature = "script")]
 fn exec_script_request(
     subcmd: &str,
     code: String,
     session: Option<String>,
+    binding: ScriptBinding,
     reset: bool,
     timeout_ms: u64,
     json_out: bool,
 ) -> ExitCode {
+    let ScriptBinding { space, task_id } = binding;
     let socket = match socket() {
         Ok(socket) => socket,
         Err(code) => return code,
@@ -744,9 +848,17 @@ fn exec_script_request(
     };
     let stateless = session.is_none();
     let outcome = match session {
-        Some(id) => session_host::run_in_session(&socket, &id, req),
-        None => Client::connect(&socket, subcmd, env!("CARGO_PKG_VERSION"))
-            .and_then(|client| SessionManager::new().run(Arc::new(client), req)),
+        Some(id) => session_host::run_in_session_with_binding(
+            &socket,
+            &id,
+            req,
+            space.as_deref(),
+            task_id.as_deref(),
+        ),
+        None => Client::connect(&socket, subcmd, env!("CARGO_PKG_VERSION")).and_then(|client| {
+            attach_client_binding(&client, subcmd, space.as_deref(), task_id.as_deref())?;
+            SessionManager::new().run(Arc::new(client), req)
+        }),
     };
     match outcome {
         Ok(out) => {
@@ -811,8 +923,8 @@ fn run_script_cli(args: RunArgs) -> ExitCode {
         eprintln!("sedna run: {msg}");
         return ExitCode::from(2);
     }
-    let (source, session, reset, timeout_ms, json) = args.into_parts();
-    let code = match source {
+    let parts = args.into_parts();
+    let code = match parts.source {
         RunSource::Eval(code) => code,
         RunSource::File(path) => match std::fs::read_to_string(&path) {
             Ok(code) => code,
@@ -833,10 +945,14 @@ fn run_script_cli(args: RunArgs) -> ExitCode {
     exec_script_request(
         "sedna run",
         code,
-        session_or_env(session),
-        reset,
-        timeout_ms,
-        json,
+        session_or_env(parts.session),
+        ScriptBinding {
+            space: space_or_env(parts.space),
+            task_id: task_id_or_env(parts.task_id),
+        },
+        parts.reset,
+        parts.timeout_ms,
+        parts.json,
     )
 }
 
@@ -1201,6 +1317,15 @@ struct SkillRunCliArgs {
 #[derive(Parser, Debug, Clone)]
 struct SkillPollCliArgs {
     name: String,
+    /// Persist session binding and Page handles across polls (default: $SEDNA_SESSION)
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+    /// Target Space name or id to attach before polling (default: $SEDNA_SPACE)
+    #[arg(long, value_name = "NAME_OR_ID")]
+    space: Option<String>,
+    /// Target persistent task id to claim/attach before polling (default: $SEDNA_TASK_ID)
+    #[arg(long = "task-id", value_name = "ID")]
+    task_id: Option<String>,
     #[arg(long, default_value_t = 30_000)]
     interval_ms: u64,
     #[arg(long)]
@@ -1429,6 +1554,7 @@ fn run_skill_run_cli(opts: SkillRunCliArgs) -> ExitCode {
         "sedna skill run",
         code,
         opts.session,
+        ScriptBinding::default(),
         false,
         opts.timeout_ms,
         opts.json_out,
@@ -1532,15 +1658,14 @@ fn run_skill_poll_cli(opts: SkillPollCliArgs) -> ExitCode {
         None => None,
     };
 
-    let client = match connect_cli_client("sedna skill poll") {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!("sedna skill poll: {e}");
-            return ExitCode::FAILURE;
-        }
+    let socket = match socket() {
+        Ok(s) => s,
+        Err(code) => return code,
     };
-    let sessions = SessionManager::new();
-    let session_name = Some(format!("skill-poll-{}", opts.name));
+    let session_name =
+        session_or_env(opts.session).unwrap_or_else(|| format!("skill-poll-{}", opts.name));
+    let space = space_or_env(opts.space);
+    let task_id = task_id_or_env(opts.task_id);
     let code = format!(
         "return await orbit.skill({}, {});",
         serde_json::to_string(&opts.name).unwrap_or_default(),
@@ -1551,12 +1676,18 @@ fn run_skill_poll_cli(opts: SkillPollCliArgs) -> ExitCode {
     loop {
         let req = ScriptRequest {
             code: code.clone(),
-            session: session_name.clone(),
+            session: Some(session_name.clone()),
             reset: false,
             timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
             cancel: None,
         };
-        match sessions.run(client.clone(), req) {
+        match session_host::run_in_session_with_binding(
+            &socket,
+            &session_name,
+            req,
+            space.as_deref(),
+            task_id.as_deref(),
+        ) {
             Ok(out) => {
                 let current_hash = canonical_result_hash(&out.value);
                 let changed = evaluate_poll_change(
@@ -2282,6 +2413,15 @@ enum AuthSub {
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 struct WatchArgs {
     url: String,
+    /// Persist session binding and Page handles across watch polls (default: $SEDNA_SESSION)
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+    /// Target Space name or id to open/reuse (default: $SEDNA_SPACE)
+    #[arg(long, value_name = "NAME_OR_ID")]
+    space: Option<String>,
+    /// Target persistent task id to claim/reuse (default: $SEDNA_TASK_ID)
+    #[arg(long = "task-id", value_name = "ID")]
+    task_id: Option<String>,
     #[arg(long)]
     selector: Option<String>,
     #[arg(long)]
@@ -2526,6 +2666,38 @@ fn run_collect_cli(_args: CollectArgs) -> ExitCode {
     ExitCode::FAILURE
 }
 
+#[cfg(any(feature = "script", test))]
+fn build_watch_script(
+    url: &str,
+    conditions: &[Value],
+    timeout_ms: u64,
+    space: Option<&str>,
+    task_id: Option<&str>,
+    close_tab: bool,
+) -> String {
+    let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+    let cond_json = serde_json::to_string(conditions).unwrap_or_else(|_| "[]".into());
+    let mut open_opts = serde_json::Map::new();
+    if let Some(s) = space.map(str::trim).filter(|s| !s.is_empty()) {
+        open_opts.insert("space".into(), Value::String(s.to_string()));
+    }
+    if let Some(t) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+        open_opts.insert("task_id".into(), Value::String(t.to_string()));
+    }
+    let open_call = if open_opts.is_empty() {
+        format!("await orbit.open({url_json})")
+    } else {
+        format!("await orbit.open({url_json}, {})", Value::Object(open_opts))
+    };
+    if close_tab {
+        format!(
+            "const p = {open_call}; try {{ return await p.watch({cond_json}, {{ timeout_ms: {timeout_ms} }}); }} finally {{ await p.close().catch(() => {{}}); }}"
+        )
+    } else {
+        format!("const p = {open_call}; return await p.watch({cond_json}, {{ timeout_ms: {timeout_ms} }});")
+    }
+}
+
 #[cfg(feature = "script")]
 fn run_watch_cli(args: WatchArgs) -> ExitCode {
     let headers = match parse_webhook_headers(&args.webhook_headers) {
@@ -2550,28 +2722,56 @@ fn run_watch_cli(args: WatchArgs) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let client = match connect_cli_client("sedna watch") {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!("sedna watch: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let code = format!(
-        "const p = await orbit.open({}, {{ new_tab: true }}); try {{ return await p.watch({}, {{ timeout_ms: {} }}); }} finally {{ await p.close().catch(() => {{}}); }}",
-        serde_json::to_string(&args.url).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&conditions).unwrap_or_else(|_| "[]".into()),
+    let session = session_or_env(args.session);
+    let space = space_or_env(args.space);
+    let task_id = task_id_or_env(args.task_id);
+    let close_tab = args.once && session.is_none() && space.is_none() && task_id.is_none();
+    let code = build_watch_script(
+        &args.url,
+        &conditions,
         args.interval_ms.clamp(500, MAX_TIMEOUT_MS_CLI),
+        space.as_deref(),
+        task_id.as_deref(),
+        close_tab,
     );
+
+    let (sock_path, direct) = if session.is_some() {
+        let sock = match socket() {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        (Some(sock), None)
+    } else {
+        let client = match connect_cli_client("sedna watch") {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                eprintln!("sedna watch: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        (None, Some((client, SessionManager::new())))
+    };
+
     loop {
         let req = ScriptRequest {
             code: code.clone(),
-            session: None,
+            session: session.clone(),
             reset: false,
             timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
             cancel: None,
         };
-        match SessionManager::new().run(client.clone(), req) {
+        let outcome = match (&session, &sock_path, &direct) {
+            (Some(id), Some(sock), _) => session_host::run_in_session_with_binding(
+                sock,
+                id,
+                req,
+                space.as_deref(),
+                task_id.as_deref(),
+            ),
+            (_, _, Some((client, sessions))) => sessions.run(client.clone(), req),
+            _ => unreachable!(),
+        };
+        match outcome {
             Ok(out) => {
                 let mut val = out.value;
                 if let Some(hook) = &args.webhook {
@@ -2703,6 +2903,8 @@ mod tests {
             Ok(RunCommand::Exec {
                 source: RunSource::Stdin,
                 session: None,
+                space: None,
+                task_id: None,
                 reset: false,
                 timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
                 json: false,
@@ -2714,6 +2916,10 @@ mod tests {
                 "1 + 2",
                 "--session",
                 "work",
+                "--space",
+                "Work",
+                "--task-id",
+                "tk-9",
                 "--reset",
                 "--timeout-ms",
                 "5000",
@@ -2722,6 +2928,8 @@ mod tests {
             Ok(RunCommand::Exec {
                 source: RunSource::Eval("1 + 2".into()),
                 session: Some("work".into()),
+                space: Some("Work".into()),
+                task_id: Some("tk-9".into()),
                 reset: true,
                 timeout_ms: 5000,
                 json: true,
@@ -2732,6 +2940,8 @@ mod tests {
             Ok(RunCommand::Exec {
                 source: RunSource::File("workflow.js".into()),
                 session: None,
+                space: None,
+                task_id: None,
                 reset: false,
                 timeout_ms: DEFAULT_CLI_TIMEOUT_MS,
                 json: false,
@@ -2741,6 +2951,8 @@ mod tests {
         assert!(parse_run_args(&["-e", "1", "file.js"]).is_err());
         assert!(parse_run_args(&["--timeout-ms", "nope"]).is_err());
         assert!(parse_run_args(&["--session"]).is_err());
+        assert!(parse_run_args(&["--space", ""]).is_err());
+        assert!(parse_run_args(&["--task-id", ""]).is_err());
     }
 
     #[test]
@@ -2991,6 +3203,12 @@ mod tests {
             "sedna",
             "watch",
             "https://status.example",
+            "--session",
+            "watch-s1",
+            "--space",
+            "Ops",
+            "--task-id",
+            "ops-watch",
             "--selector",
             ".ready",
             "--text",
@@ -3010,6 +3228,9 @@ mod tests {
         match watch.command {
             Command::Watch(a) => {
                 assert_eq!(a.url, "https://status.example");
+                assert_eq!(a.session.as_deref(), Some("watch-s1"));
+                assert_eq!(a.space.as_deref(), Some("Ops"));
+                assert_eq!(a.task_id.as_deref(), Some("ops-watch"));
                 assert_eq!(a.selector.as_deref(), Some(".ready"));
                 assert_eq!(a.text.as_deref(), Some("Deployed"));
                 assert_eq!(a.network.as_deref(), Some("/api/status"));
@@ -3085,6 +3306,12 @@ mod tests {
             "skill",
             "poll",
             "hn-poll",
+            "--session",
+            "poll-s1",
+            "--space",
+            "Research",
+            "--task-id",
+            "hn-task",
             "--interval-ms",
             "1500",
             "--webhook",
@@ -3108,6 +3335,9 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(a.name, "hn-poll");
+                assert_eq!(a.session.as_deref(), Some("poll-s1"));
+                assert_eq!(a.space.as_deref(), Some("Research"));
+                assert_eq!(a.task_id.as_deref(), Some("hn-task"));
                 assert_eq!(a.interval_ms, 1500);
                 assert_eq!(a.webhook.as_deref(), Some("https://hook.example/poll"));
                 assert_eq!(a.webhook_headers, vec!["X-Test: 1"]);
@@ -3123,6 +3353,77 @@ mod tests {
             }
             _ => panic!("expected Skill Poll"),
         }
+    }
+
+    #[test]
+    fn space_and_task_id_flags_and_env_fallback_work() {
+        let cmd = Cli::command();
+        for (path, label) in [
+            (vec!["run"], "run"),
+            (vec!["watch"], "watch"),
+            (vec!["skill", "poll"], "skill poll"),
+        ] {
+            let mut sub = &cmd;
+            for name in path {
+                sub = sub
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("missing subcommand {name}"));
+            }
+            assert!(
+                sub.get_arguments().any(|a| a.get_id() == "space"),
+                "{label} missing --space"
+            );
+            assert!(
+                sub.get_arguments().any(|a| a.get_id() == "task_id"),
+                "{label} missing --task-id"
+            );
+            assert!(
+                sub.get_arguments().any(|a| a.get_id() == "session"),
+                "{label} missing --session"
+            );
+        }
+
+        // CLI overrides env; empty/hyphenated values are ignored.
+        assert_eq!(
+            resolve_arg_with_env(Some(" Work ".into()), Some("Home".into())).as_deref(),
+            Some("Work")
+        );
+        assert_eq!(
+            resolve_arg_with_env(None, Some(" Home ".into())).as_deref(),
+            Some("Home")
+        );
+        assert_eq!(
+            resolve_arg_with_env(Some("   ".into()), Some("tk-env".into())).as_deref(),
+            Some("tk-env")
+        );
+        assert_eq!(resolve_arg_with_env(None, Some("-bad".into())), None);
+    }
+
+    #[test]
+    fn build_watch_script_omits_new_tab_and_passes_binding_options() {
+        let conds = vec![json!({ "kind": "selector", "value": ".ready", "state": "visible" })];
+        let bare = build_watch_script("https://example.com", &conds, 5000, None, None, false);
+        assert!(bare.contains("await orbit.open(\"https://example.com\")"));
+        assert!(!bare.contains("new_tab"));
+        assert!(!bare.contains("p.close()"));
+
+        let bound = build_watch_script(
+            "https://example.com",
+            &conds,
+            5000,
+            Some("Work"),
+            Some("tk-1"),
+            false,
+        );
+        assert!(bound.contains("await orbit.open(\"https://example.com\", "));
+        assert!(bound.contains("\"space\":\"Work\""));
+        assert!(bound.contains("\"task_id\":\"tk-1\""));
+        assert!(!bound.contains("new_tab"));
+        assert!(!bound.contains("p.close()"));
+
+        let oneshot = build_watch_script("https://example.com", &conds, 5000, None, None, true);
+        assert!(oneshot.contains("p.close()"));
+        assert!(!oneshot.contains("new_tab"));
     }
 
     #[test]

@@ -63,6 +63,8 @@ struct Agent {
     claimed_user_space: bool,
     /// Persistent task ID if this agent is attached to a registered task space.
     task_id: Option<String>,
+    /// Space ID most recently delivered by `release` without being destroyed.
+    last_delivered_space_id: Option<u64>,
     /// The refs of its latest snapshot of each tab (shared with [`fast_router::FastConn`]).
     refs: Arc<Mutex<HashMap<u64, tools::TabRefs>>>,
     /// The person closed its space or window, which stops it for good.
@@ -281,8 +283,8 @@ fn teardown_agent_space(
         .ok();
 }
 
-fn teardown_keep_for_disconnect(claimed_user_space: bool) -> Keep {
-    if claimed_user_space {
+pub(crate) fn teardown_keep_for_disconnect(claimed_user_space: bool, keep_warm: bool) -> Keep {
+    if claimed_user_space || keep_warm {
         Keep::All
     } else {
         Keep::None
@@ -294,10 +296,14 @@ fn teardown_agent_window(agent: &Agent, cx: &mut App) {
         return;
     };
     if let Some(space_id) = agent.space_id {
+        let keep_warm = window
+            .read(cx)
+            .ok()
+            .is_some_and(|this| this.space_is_keep_warm(space_id));
         teardown_agent_space(
             window,
             space_id,
-            teardown_keep_for_disconnect(agent.claimed_user_space),
+            teardown_keep_for_disconnect(agent.claimed_user_space, keep_warm),
             false,
             cx,
         );
@@ -349,7 +355,18 @@ fn stop_serving(cx: &mut App) {
         teardown_agent_window(agent, cx);
     }
     for task in detached_tasks {
-        teardown_agent_space(task.window, task.space_id, Keep::None, false, cx);
+        let keep_warm = task
+            .window
+            .read(cx)
+            .ok()
+            .is_some_and(|this| this.space_is_keep_warm(task.space_id));
+        teardown_agent_space(
+            task.window,
+            task.space_id,
+            teardown_keep_for_disconnect(false, keep_warm),
+            false,
+            cx,
+        );
     }
     drop(gone);
     log::info!("agents: stopped listening");
@@ -484,6 +501,7 @@ fn receive(message: Inbound, cx: &mut App) {
                     space_id: None,
                     claimed_user_space: false,
                     task_id: None,
+                    last_delivered_space_id: None,
                     refs,
                     stopped: false,
                     live,
@@ -645,16 +663,22 @@ fn clean_name(name: &str) -> String {
     joined.chars().take(40).collect()
 }
 
+fn attach_last_delivered_space_id(out: &mut Value, last_delivered_space_id: Option<u64>) {
+    if let Some(sid) = last_delivered_space_id {
+        out["last_delivered_space_id"] = Value::String(sid.to_string());
+    }
+}
+
 /// The spaces agents may use. The Agents space is always there; the
 /// person's own spaces only at the level they chose for each.
 fn spaces(connection: u64, cx: &mut App) -> Value {
     // Which of them its workspace is in now, if it has one.
-    let (window, space_id) = cx
+    let (window, space_id, last_delivered_space_id) = cx
         .global::<Agents>()
         .agents
         .get(&connection)
-        .map(|agent| (agent.window, agent.space_id))
-        .unwrap_or((None, None));
+        .map(|agent| (agent.window, agent.space_id, agent.last_delivered_space_id))
+        .unwrap_or((None, None, None));
     let current = window
         .and_then(|window| {
             window
@@ -751,13 +775,15 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
         None => ("agents".to_string(), "Agents"),
     };
     lines.push(format!("Your window is in {at}."));
-    json!({
+    let mut out = json!({
         "text": lines.join("\n"),
         "spaces": listed,
         "windows": windows_summary,
         "profiles": profiles,
         "current": here,
-    })
+    });
+    attach_last_delivered_space_id(&mut out, last_delivered_space_id);
+    out
 }
 
 fn scan_user_profiles() -> Vec<String> {
@@ -846,6 +872,9 @@ pub(crate) fn on_agent_space_closed(connection: u64, space_id: u64, cx: &mut App
             agent.window = None;
             agent.space_id = None;
             agent.claimed_user_space = false;
+            if agent.last_delivered_space_id == Some(space_id) {
+                agent.last_delivered_space_id = None;
+            }
             lock_mutex(&agent.refs).clear();
             agent.live.end();
             agent.task_id.take()
@@ -953,9 +982,34 @@ mod tests {
     }
 
     #[test]
-    fn teardown_keep_for_disconnect_preserves_claimed_user_space() {
-        assert!(matches!(teardown_keep_for_disconnect(true), Keep::All));
-        assert!(matches!(teardown_keep_for_disconnect(false), Keep::None));
+    fn teardown_keep_for_disconnect_preserves_claimed_user_space_and_keep_warm() {
+        assert!(matches!(
+            teardown_keep_for_disconnect(true, false),
+            Keep::All
+        ));
+        assert!(matches!(
+            teardown_keep_for_disconnect(false, true),
+            Keep::All
+        ));
+        assert!(matches!(
+            teardown_keep_for_disconnect(true, true),
+            Keep::All
+        ));
+        assert!(matches!(
+            teardown_keep_for_disconnect(false, false),
+            Keep::None
+        ));
+    }
+
+    #[test]
+    fn attach_last_delivered_space_id_is_optional_additive_string() {
+        let mut without = json!({ "current": "agents", "spaces": [] });
+        attach_last_delivered_space_id(&mut without, None);
+        assert!(without.get("last_delivered_space_id").is_none());
+
+        let mut with = json!({ "current": "agents", "spaces": [] });
+        attach_last_delivered_space_id(&mut with, Some(42));
+        assert_eq!(with["last_delivered_space_id"], json!("42"));
     }
 
     #[test]

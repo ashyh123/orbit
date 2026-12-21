@@ -122,7 +122,7 @@ fn task_list(cx: &mut AsyncApp) -> Result<Value, Error> {
                 t.window
                     .read(cx)
                     .ok()
-                    .is_some_and(|w| w.has_controlled_space(t.space_id))
+                    .is_some_and(|w| w.has_space(t.space_id))
             })
             .map(|t| t.task_id.clone())
             .collect();
@@ -203,7 +203,7 @@ fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
             .window
             .read(cx)
             .ok()
-            .is_some_and(|w| w.has_controlled_space(task.space_id));
+            .is_some_and(|w| w.has_space(task.space_id));
         if !still_open {
             cx.global_mut::<Agents>().tasks.remove(&task_id);
             return Err(Error::new(
@@ -255,6 +255,7 @@ fn task_claim(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
             agent.space_id = Some(task.space_id);
             agent.claimed_user_space = false;
             agent.task_id = Some(task_id.clone());
+            agent.last_delivered_space_id = None;
             lock_refs(&agent.refs).clear();
         }
         sync_task_guardrails(connection, cx);

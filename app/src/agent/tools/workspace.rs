@@ -44,6 +44,12 @@ pub(super) fn no_window() -> Error {
     )
 }
 
+fn clear_last_delivered_space(connection: u64, cx: &mut App) {
+    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+        agent.last_delivered_space_id = None;
+    }
+}
+
 /// An agent's workspace: creates a task Space inside the existing normal Orbit
 /// window, falling back to a standalone agent window only when no normal Orbit
 /// window is open.
@@ -86,6 +92,7 @@ pub(super) fn workspace_or_new(
             )
         }) {
             set_agent_workspace(connection, host, Some(space_id), false, None, cx);
+            clear_last_delivered_space(connection, cx);
             return Ok((host, Some(space_id)));
         }
     }
@@ -94,6 +101,7 @@ pub(super) fn workspace_or_new(
             this.create_task_space(connection, name.clone(), space_name, profile, cx)
         }) {
             set_agent_workspace(connection, host, Some(space_id), false, None, cx);
+            clear_last_delivered_space(connection, cx);
             return Ok((host, Some(space_id)));
         }
     }
@@ -118,6 +126,7 @@ pub(super) fn workspace_or_new(
             .ok();
     }
     set_agent_workspace(connection, window, None, false, None, cx);
+    clear_last_delivered_space(connection, cx);
     Ok((window, None))
 }
 
@@ -233,6 +242,19 @@ pub(super) fn format_release_text(claimed: bool, destroyed: bool, kept_tabs: &[u
     }
 }
 
+pub(super) fn update_task_on_release<W>(
+    tasks: &mut crate::agent::TaskRegistry<W>,
+    task_id: &str,
+    keep: &Keep,
+) {
+    if matches!(keep, Keep::None) {
+        tasks.remove(task_id);
+    } else if let Some(task) = tasks.get_mut(task_id) {
+        task.owner_connection = None;
+        task.state = TaskState::Detached;
+    }
+}
+
 pub(super) fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
     let keep = parse_release_keep(params)?;
     let present = parse_release_present(params)?;
@@ -284,7 +306,7 @@ pub(super) fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
                 task_id: Some(tid), ..
             }) = reset_agent_workspace(connection, true, false, cx)
             {
-                cx.global_mut::<Agents>().tasks.remove(&tid);
+                update_task_on_release(&mut cx.global_mut::<Agents>().tasks, &tid, &keep);
             }
         });
         let outcome = window
@@ -296,6 +318,11 @@ pub(super) fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
                 closed_tabs: Vec::new(),
                 kept_tabs: Vec::new(),
             });
+        cx.update(|cx| {
+            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+                agent.last_delivered_space_id = (!outcome.destroyed).then_some(sid);
+            }
+        });
         let delivered = !outcome.destroyed && !claimed;
         let space_name = if outcome.destroyed {
             None
@@ -356,6 +383,7 @@ pub(super) fn release(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
     }
     cx.update(|cx| {
         reset_agent_workspace(connection, true, false, cx);
+        clear_last_delivered_space(connection, cx);
     });
     window
         .update(cx, |this, win, cx| this.agent_close_window(win, cx))
@@ -530,7 +558,17 @@ pub(super) fn detach_current_workspace(connection: u64, cx: &mut App) {
 
     if let Some(win) = window {
         if let Some(sid) = space_id {
-            crate::agent::teardown_agent_space(win, sid, Keep::None, false, cx);
+            let keep_warm = win
+                .read(cx)
+                .ok()
+                .is_some_and(|this| this.space_is_keep_warm(sid));
+            crate::agent::teardown_agent_space(
+                win,
+                sid,
+                crate::agent::teardown_keep_for_disconnect(false, keep_warm),
+                false,
+                cx,
+            );
         } else {
             win.update(cx, |this, win, cx| this.agent_close_window(win, cx))
                 .ok();
@@ -693,6 +731,7 @@ pub(super) async fn take_over(
                 agent.window = Some(window);
                 agent.space_id = Some(space_id);
                 agent.claimed_user_space = true;
+                agent.last_delivered_space_id = None;
                 lock_refs(&agent.refs).clear();
             }
         });
@@ -929,6 +968,7 @@ pub(super) fn attach_space_for_connection(
                         agent.window = Some(window);
                         agent.space_id = Some(space_id);
                         agent.claimed_user_space = true;
+                        agent.last_delivered_space_id = None;
                         lock_refs(&agent.refs).clear();
                     }
                     hold_to_guardrails(connection, cx);

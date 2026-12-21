@@ -4,7 +4,7 @@ type Mode = "auto" | "trusted" | "fast";
 type Opts = object;
 declare const orbit: {
   // reuses tab on url unless new_tab: true
-  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string; profile_mode?: "ephemeral" | "persistent" | "clone_space"; source_space_id?: string; space?: string; vault?: "none" | "read_only" }): Promise<Page>;
+  open(url: string, opts?: { new_tab?: boolean; name?: string; profile?: string; profile_mode?: "ephemeral" | "persistent" | "clone_space"; source_space_id?: string; space?: string; task_id?: string; vault?: "none" | "read_only" }): Promise<Page>;
   tabs(): Promise<Page[]>; pages(): Promise<Page[]>; // same
   page(tabId: string): Page;
   spaces(): Promise<any>;
@@ -13,6 +13,7 @@ declare const orbit: {
   handOff(reason: string, opts?: { non_blocking?: boolean; kind?: string; tab?: Page | string }): Promise<any>;
   waitForControl(timeoutMsOrOpts?: number | { max_checks?: number; poll_interval_ms?: number; timeout_ms?: number }): Promise<{ resumed: boolean; text: string; checks?: number; max_checks?: number; should_stop?: boolean }>;
   release(opts?: string | { summary?: string; close?: boolean; keep?: "all" | (Page | string)[]; name?: string; present?: "notify" | "switch" | "silent" }): Promise<any>;
+  task(actionOrOpts?: string | { action?: "list" | "create" | "claim" | "detach" | "close"; task_id?: string; label?: string; keep?: "all" | (Page | string)[] }): Promise<any>;
   context(opts?: string | { profile?: string; domain?: string; limit?: number }): Promise<{ spaces: any[]; profiles: string[]; domains: any[]; vault: any }>;
   collect(urlOrUrls: string | string[], opts?: { mode?: "auto" | "page" | "apis" | "fetch"; profile?: string; profile_mode?: string; source_space_id?: string; vault?: "none" | "read_only"; auth?: "detect" | "handoff"; keep_open?: boolean; deliver?: { url: string; headers?: Opts; secret?: string; timeout_ms?: number; max_retries?: number } }): Promise<any>;
   deliver(url: string, payload: any, opts?: { headers?: Opts; secret?: string; timeout_ms?: number; max_retries?: number }): any;
