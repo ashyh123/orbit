@@ -8,9 +8,9 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, rgb, rgba, AnyElement, App, Context, Div, ElementId, EventEmitter,
-    FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful,
-    Subscription, Task, WeakEntity, Window,
+    canvas, div, prelude::*, px, rgb, rgba, AnyElement, App, Bounds, Context, Div, ElementId,
+    EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Pixels, Role, ScrollHandle,
+    SharedString, Stateful, Subscription, Task, WeakEntity, Window,
 };
 use gpui_cef::{DownloadAction, DownloadState, Zoom};
 use orbit_core::task_history::{
@@ -116,6 +116,48 @@ pub(super) enum HubEvent {
 /// the browser window even at Orbit's minimum `720×480` size.
 fn hub_panel_max_height(window_height: f32, top_tabs: bool) -> f32 {
     (window_height - toolbar_popup_top(top_tabs) - 16.).clamp(0., 640.)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HubPanelLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    max_height: f32,
+}
+
+/// Anchors the Browser Hub popover directly beneath `#browser-hub-button`,
+/// right-aligned to the trigger and clamped within viewport margins. Falls back
+/// to the top-right default when no valid anchor bounds are available.
+fn compute_hub_panel_layout(
+    anchor: Option<Bounds<Pixels>>,
+    viewport_width: f32,
+    viewport_height: f32,
+    top_tabs: bool,
+) -> HubPanelLayout {
+    let margin = 8.;
+    let width = HUB_WIDTH.min((viewport_width - margin * 2.).max(160.));
+    let (x, y, max_height) = match anchor {
+        Some(bounds) if f32::from(bounds.size.width) > 0. && f32::from(bounds.size.height) > 0. => {
+            let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+            let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height);
+            let x = (right - width).clamp(margin, (viewport_width - width - margin).max(margin));
+            let y = (bottom + 4.).max(toolbar_popup_top(top_tabs));
+            let max_height = (viewport_height - y - 16.).clamp(0., 640.);
+            (x, y, max_height)
+        }
+        _ => (
+            (viewport_width - width - TOOLBAR_RIGHT_INSET).max(margin),
+            toolbar_popup_top(top_tabs),
+            hub_panel_max_height(viewport_height, top_tabs),
+        ),
+    };
+    HubPanelLayout {
+        x,
+        y,
+        width,
+        max_height,
+    }
 }
 
 /// Formats a CEF zoom factor (e.g. `1.0`, `1.25`) as a percentage label.
@@ -436,6 +478,7 @@ impl HubSnapshot {
 pub(super) struct BrowserHub {
     browser: WeakEntity<BrowserWindow>,
     initial_snap: Option<HubSnapshot>,
+    anchor_bounds: Option<Bounds<Pixels>>,
     active_tab: HubTab,
     back_stack: Vec<HubTab>,
     scroll: ScrollHandle,
@@ -506,6 +549,7 @@ impl BrowserHub {
         browser: gpui::Entity<BrowserWindow>,
         initial_tab: HubTab,
         initial_snap: HubSnapshot,
+        anchor_bounds: Option<Bounds<Pixels>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let downloads = Downloads::global(cx);
@@ -514,6 +558,7 @@ impl BrowserHub {
         let mut hub = Self {
             browser: browser.downgrade(),
             initial_snap: Some(initial_snap),
+            anchor_bounds,
             active_tab: initial_tab,
             back_stack: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -2188,7 +2233,13 @@ impl Render for BrowserHub {
             )
         };
         let top_tabs = settings::current().tab_bar_layout == settings::TabBarLayout::Top;
-        let max_h = hub_panel_max_height(f32::from(window.viewport_size().height), top_tabs);
+        let viewport = window.viewport_size();
+        let layout = compute_hub_panel_layout(
+            self.anchor_bounds,
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+            top_tabs,
+        );
         let root = self.active_tab == HubTab::Overview;
         let rows = match self.active_tab {
             HubTab::Overview => self.render_root_menu(&snap, active_downloads, cx),
@@ -2218,10 +2269,10 @@ impl Render for BrowserHub {
         // Keep Back and Settings reachable even when the list is taller than the window.
         let panel = menu_surface()
             .absolute()
-            .top(px(toolbar_popup_top(top_tabs)))
-            .right(px(TOOLBAR_RIGHT_INSET))
-            .w(px(HUB_WIDTH))
-            .max_h(px(max_h))
+            .top(px(layout.y))
+            .left(px(layout.x))
+            .w(px(layout.width))
+            .max_h(px(layout.max_height))
             .p(px(8.))
             .rounded(px(16.))
             .overflow_hidden()
@@ -2427,6 +2478,15 @@ impl BrowserWindow {
         let badge_color =
             hub_button_badge_color(active_downloads, has_delivered_unread, colors().accent);
         let open = self.is_hub_open();
+        let hub_button_bounds = self.page_ui.hub_button_bounds.clone();
+        let locate = canvas(
+            move |bounds, _, _| hub_button_bounds.set(Some(bounds)),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
 
         Self::toolbar_button("browser-hub-button", HubTab::Overview.title(), open)
             .aria_expanded(open)
@@ -2434,6 +2494,7 @@ impl BrowserWindow {
                 cx.stop_propagation();
                 this.toggle_hub(window, cx);
             }))
+            .child(locate)
             .child(sized_icon("ellipsis", 20., rgba(colors().text)))
             .when_some(badge_color, |btn, dot| {
                 btn.child(
@@ -2490,7 +2551,10 @@ impl BrowserWindow {
         }
         let initial_snap = HubSnapshot::from_window(self, cx);
         let browser_entity = cx.entity();
-        let hub = cx.new(|cx| BrowserHub::new(browser_entity, initial_tab, initial_snap, cx));
+        let anchor_bounds = self.page_ui.hub_button_bounds.get();
+        let hub = cx.new(|cx| {
+            BrowserHub::new(browser_entity, initial_tab, initial_snap, anchor_bounds, cx)
+        });
         let opened = crate::ui::open_popup_overlay(window, cx, true, &hub, |hub, window, cx| {
             hub.attach(window, cx)
         });
@@ -2696,6 +2760,56 @@ mod tests {
             assert_eq!(hub_panel_max_height(1200., top_tabs), 640.);
         }
         assert!(hub_panel_max_height(480., true) < hub_panel_max_height(480., false));
+    }
+
+    #[test]
+    fn hub_panel_aligns_to_anchor_when_right_side_panel_is_open() {
+        let anchor = Bounds::new(gpui::point(px(960.), px(6.)), gpui::size(px(28.), px(28.)));
+        let layout = compute_hub_panel_layout(Some(anchor), 1400., 900., false);
+        assert_eq!(layout.width, HUB_WIDTH);
+        assert_eq!(layout.x + layout.width, 988.);
+        assert_eq!(layout.y, toolbar_popup_top(false));
+        assert_eq!(layout.max_height, 640.);
+    }
+
+    #[test]
+    fn hub_panel_aligns_to_anchor_without_side_panel() {
+        let anchor = Bounds::new(
+            gpui::point(px(1360.), px(10.)),
+            gpui::size(px(28.), px(28.)),
+        );
+        let layout = compute_hub_panel_layout(Some(anchor), 1400., 900., false);
+        assert_eq!(layout.width, HUB_WIDTH);
+        assert_eq!(layout.x + layout.width, 1388.);
+        assert_eq!(layout.y, 42.0_f32.max(toolbar_popup_top(false)));
+    }
+
+    #[test]
+    fn hub_panel_clamps_within_narrow_viewport() {
+        let anchor = Bounds::new(gpui::point(px(40.), px(8.)), gpui::size(px(28.), px(28.)));
+        let layout = compute_hub_panel_layout(Some(anchor), 240., 480., false);
+        assert_eq!(layout.width, 224.);
+        assert_eq!(layout.x, 8.);
+        assert!(layout.x + layout.width <= 232.);
+    }
+
+    #[test]
+    fn hub_panel_falls_back_to_top_right_when_anchor_missing_or_empty() {
+        let expected_x = (1280. - HUB_WIDTH - TOOLBAR_RIGHT_INSET).max(8.);
+        let expected_y = toolbar_popup_top(true);
+        let expected_max_h = hub_panel_max_height(720., true);
+        let expected = HubPanelLayout {
+            x: expected_x,
+            y: expected_y,
+            width: HUB_WIDTH,
+            max_height: expected_max_h,
+        };
+        assert_eq!(compute_hub_panel_layout(None, 1280., 720., true), expected);
+        let empty = Bounds::new(gpui::point(px(960.), px(6.)), gpui::size(px(0.), px(28.)));
+        assert_eq!(
+            compute_hub_panel_layout(Some(empty), 1280., 720., true),
+            expected
+        );
     }
 
     #[test]

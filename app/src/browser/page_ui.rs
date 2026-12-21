@@ -59,6 +59,9 @@ pub(super) struct PageUi {
     /// Timestamp when the hub closed via deactivation, used to debounce
     /// clicking `#browser-hub-button` while the popup is open.
     pub(super) hub_closed_at: Option<Instant>,
+    /// Laid-out bounds of `#browser-hub-button` in window coordinates, used to
+    /// anchor the Browser Hub popover directly beneath its trigger button.
+    pub(super) hub_button_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// The toolbar Extensions popover, while it is open.
     pub(super) extensions_popover: Option<(WindowHandle<ExtensionsPopover>, gpui::Subscription)>,
     /// Timestamp when the Extensions popover closed via deactivation, used to
