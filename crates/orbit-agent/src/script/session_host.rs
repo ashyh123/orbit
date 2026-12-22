@@ -14,7 +14,7 @@ use std::{
 };
 
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -503,6 +503,7 @@ pub fn serve_session_with_ready(
 
     let sessions = SessionManager::with_limits(idle_timeout, 1);
     let client_slot: Arc<Mutex<Option<Arc<Client>>>> = Arc::new(Mutex::new(None));
+    let workspace_attached = AtomicBool::new(false);
     // This host serves one request at a time. None means a request is running.
     let idle_since = Arc::new(Mutex::new(Some(Instant::now())));
     let (shutdown, shutdown_rx) = mpsc::channel::<()>();
@@ -570,6 +571,7 @@ pub fn serve_session_with_ready(
             &binding_path,
             &sessions,
             &client_slot,
+            &workspace_attached,
         ) {
             break Some(stream);
         }
@@ -636,6 +638,7 @@ fn handle_connection(
     binding_path: &Path,
     sessions: &SessionManager,
     client_slot: &Mutex<Option<Arc<Client>>>,
+    workspace_attached: &AtomicBool,
 ) -> bool {
     let mut line = String::new();
     match BufReader::new(&mut *writer)
@@ -709,19 +712,23 @@ fn handle_connection(
                 }
             };
 
-            if !freshly_connected && (explicit_space.is_some() || explicit_task_id.is_some()) {
-                if let Err(err) = apply_explicit_binding(
-                    &client,
-                    session_id,
-                    binding_path,
-                    explicit_space.as_deref(),
-                    explicit_task_id.as_deref(),
-                ) {
-                    let _ = write_reply(
-                        writer,
-                        &json!({ "ok": false, "code": err.code, "message": err.message }),
-                    );
-                    return false;
+            if !freshly_connected {
+                if explicit_space.is_some() || explicit_task_id.is_some() {
+                    if let Err(err) = apply_explicit_binding(
+                        &client,
+                        session_id,
+                        binding_path,
+                        explicit_space.as_deref(),
+                        explicit_task_id.as_deref(),
+                    ) {
+                        let _ = write_reply(
+                            writer,
+                            &json!({ "ok": false, "code": err.code, "message": err.message }),
+                        );
+                        return false;
+                    }
+                } else if !workspace_attached.load(Ordering::Relaxed) {
+                    restore_persisted_binding(&client, session_id, binding_path);
                 }
             }
 
@@ -736,13 +743,14 @@ fn handle_connection(
             };
 
             let run_result = sessions.run(client.clone(), script_req);
-            sync_binding_after_run(
+            let still_attached = sync_binding_after_run(
                 &client,
                 binding_path,
                 &prev_binding,
                 explicit_space.as_deref(),
                 explicit_task_id.as_deref(),
             );
+            workspace_attached.store(still_attached, Ordering::Relaxed);
 
             match run_result {
                 Ok(output) => {
@@ -912,23 +920,27 @@ fn restore_persisted_binding(client: &Client, session_id: &str, binding_path: &P
     }
 }
 
+/// Synchronizes `.binding.json` from live `spaces` / `task list` state after a
+/// script run. Returns `true` when the connection remains attached to a
+/// concrete Space (`current` is not `"agents"` / empty).
 fn sync_binding_after_run(
     client: &Client,
     binding_path: &Path,
     prev: &SessionBinding,
     explicit_space: Option<&str>,
     explicit_task_id: Option<&str>,
-) {
+) -> bool {
     if !client.is_open() {
-        return;
+        return false;
     }
     let Ok(spaces_val) = client.call("spaces", json!({}), Some(BINDING_CALL_TIMEOUT)) else {
-        return;
+        return false;
     };
 
     let mut next = prev.clone();
     let current = normalize_opt_str(spaces_val.get("current").and_then(Value::as_str))
         .filter(|s| !s.eq_ignore_ascii_case("agents"));
+    let still_attached = current.is_some();
     let spaces_array = spaces_val.get("spaces").and_then(Value::as_array);
     let known_space_ids: Vec<&str> = spaces_array
         .map(|arr| {
@@ -1003,6 +1015,7 @@ fn sync_binding_after_run(
     if &next != prev {
         let _ = write_binding_file(binding_path, &next);
     }
+    still_attached
 }
 
 fn get_or_connect_client(
@@ -1888,6 +1901,100 @@ mod tests {
         )
         .unwrap();
         assert!(!binding_path.exists());
+
+        close_session(&orbit_sock, session_id).unwrap();
+        host.join().unwrap();
+        if let Ok(c) = Client::connect(&orbit_sock, "cleanup", "0") {
+            let _ = c.call("stop_mock", json!({}), Some(Duration::from_secs(1)));
+        }
+        orbit.join().unwrap();
+    }
+
+    #[test]
+    fn active_connection_reattaches_after_keep_release_without_reconnecting() {
+        let folder = Folder::new("sess-bind-active-reattach");
+        let orbit_sock = folder.0.join("agent.sock");
+        let state = Arc::new(Mutex::new(BindingMockState::default()));
+        let orbit = mock_orbit_with_bindings(Listener::bind(&orbit_sock).unwrap(), state.clone());
+        let session_id = "devin-win-test";
+        let binding_path = binding_path_for(&session_socket_path(&orbit_sock, session_id));
+
+        let (sig, ready) = io::pipe().unwrap();
+        let serve_sock = orbit_sock.clone();
+        let host = std::thread::spawn(move || {
+            serve_session_with_ready(&serve_sock, session_id, Duration::from_secs(30), ready)
+                .unwrap();
+        });
+        assert_eq!(
+            read_startup_signal(sig, Instant::now() + Duration::from_secs(5)).unwrap(),
+            READY
+        );
+
+        // Run 1: opens a space and calls release({ keep: true }) -> detaches while staying connected.
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "await orbit.call('open_mock', { space_id: '1797836257794' }); await orbit.call('release_mock', { keep: true }); 'r1'".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_binding_file(&binding_path).space_id.as_deref(),
+            Some("1797836257794")
+        );
+
+        // Run 2: same active daemon & socket connection; must auto-reattach via switch_space before script runs.
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "const sp = await orbit.call('spaces', {}); return sp.current;".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let switches_after_r2: Vec<String> = state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(m, _)| m == "switch_space")
+            .filter_map(|(_, p)| p.get("space").and_then(Value::as_str).map(String::from))
+            .collect();
+        assert_eq!(switches_after_r2, vec!["1797836257794".to_string()]);
+
+        // Run 3: still attached after Run 2, so no redundant switch_space should be issued.
+        run_in_session(
+            &orbit_sock,
+            session_id,
+            ScriptRequest {
+                code: "'r3'".into(),
+                session: Some(session_id.into()),
+                reset: false,
+                timeout_ms: 5000,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let switch_count_after_r3 = state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(m, _)| m == "switch_space")
+            .count();
+        assert_eq!(
+            switch_count_after_r3, 1,
+            "should not emit redundant switch_space while already attached"
+        );
 
         close_session(&orbit_sock, session_id).unwrap();
         host.join().unwrap();
