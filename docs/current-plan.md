@@ -2,6 +2,10 @@
 
 2026-12-17 更新 · [文档索引](README.md) · [产品路线图](agent-roadmap.md) · [验证指南](development.md#testing-and-typechecking) · [Bug 台账](bugs.md)
 
+> [!NOTE]
+> **项目状态：已停止开发（2026-12-22 归档）**
+> Sedna 浏览器本体的开发到此收尾，下方 M0–M3 里程碑与文档保留作为历史归档参考。独立解耦的 [`crates/gpui-pilot`](../crates/gpui-pilot)（原生 GPUI 界面驱动与评审工具）后续可能会作为独立项目继续演进。
+
 **战略聚焦：全面收缩至 macOS 单端打磨，将 Sedna 建设为纯本地 Personal Agent（PA）脚手架与安全身份网关。**
 Sedna 坚持“不内置模型、不内置聊天界面、不托管 API 密钥”的纯脚手架原则；通过聚焦 macOS 原生日常体验、重构核心 UI、为外部 PA 提供**常驻已登录 Space、通用 Cookie/Profile 上下文采集、以及按 Profile 硬隔离的凭证盲填代理（Vault Broker）**，让任意外部 Personal Agent 都能在不接触明文密码的前提下，安全高效地接管、收集并向用户反馈信息。
 
