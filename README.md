@@ -26,6 +26,9 @@
   <a href="docs/README.md">All docs</a>
 </p>
 
+> [!NOTE]
+> **Project archived (2026-12-22):** Active development of the Sedna browser has concluded. The repository remains available as a reference for GPUI + CEF integration on macOS and local agent browser tooling. The decoupled UI-automation crate ([`crates/gpui-pilot`](crates/gpui-pilot)) may continue independently as a standalone project.
+
 ---
 
 ## Why Sedna
